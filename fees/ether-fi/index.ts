@@ -1,18 +1,11 @@
 // https://etherfi.gitbook.io/etherfi/liquid/technical-documentation#fees
-import * as sdk from "@defillama/sdk";
-import { Adapter, Dependencies, FetchOptions } from "../../adapters/types";
+import { Adapter, FetchOptions } from "../../adapters/types";
+import { Balances } from "@defillama/sdk";
 import { CHAIN } from "../../helpers/chains";
-import { ethers } from "ethers";
 import ADDRESSES from '../../helpers/coreAssets.json';
-import { queryDuneSql } from '../../helpers/dune';
 import { METRIC } from "../../helpers/metrics";
 
-const EETH = ADDRESSES.ethereum.EETH;
-const EIGEN = ADDRESSES.ethereum.EIGEN;
-const LIQUIDITY_POOL = "0x308861A430be4cce5502d0A12724771Fc6DaF216";
 const STETH = ADDRESSES.ethereum.STETH;
-const SSV = "0x9D65fF81a3c488d585bBfb0Bfe3c7707c7917f54";
-const OBOL = "0x0B010000b7624eb9B3DfBC279673C76E9D29D5F7";
 const YEAR = 365;
 
 const accountStateV1Abi = 'function accountantState() view returns (address payoutAddress, uint96 highwaterMark, uint128 feesOwedInBase, uint128 totalSharesLastUpdate, uint96 exchangeRate, uint16 allowedExchangeRateChangeUpper, uint16 allowedExchangeRateChangeLower, uint64 lastUpdateTimestamp, bool isPaused, uint24 minimumUpdateDelayInSeconds, uint16 platformFee, uint16)';
@@ -51,15 +44,36 @@ const LIQUID_VAULTS = {
   },
 }
 
+// Vaults with no management fee line that still earn yield for depositors (getRate growth).
+// From the vault/accountant list of the etherfi-liquid TVL adapter, without the weETH vaults (see WEETH_BACKED_VAULTS).
+const ETHEREUM_YIELD_ONLY_VAULTS = [
+  { target: '0x83599937c2C9bEA0E0E8ac096c6f32e86486b410', accountant: '0x04B8136820598A4e50bEe21b8b6a23fE25Df9Bd8' }, // Liquid Bera ETH
+  { target: '0xca8711dAF13D852ED2121E4bE3894Dae366039E4', accountant: '0xb53244f7716dC83811C8fB1a91971dC188C1C5aA' }, // Liquid Move ETH
+  { target: '0xC673ef7791724f0dcca38adB47Fbb3AEF3DB6C80', accountant: '0xF44BD12956a0a87c2C20113DdFe1537A442526B5' }, // Liquid Bera BTC
+  { target: '0x352180974C71f84a934953Cf49C4E538a6F9c997', accountant: '0xBae19b38Bf727Be64AF0B578c34985c3D612e2Ba' }, // Liquid Elixir
+]
+
+const chainConfig: Record<string, { start: string, vaults: { name: string, target: string, accountant: string, version: string }[] }> = {
+  [CHAIN.ETHEREUM]: {
+    start: '2024-03-13',
+    vaults: Object.values(LIQUID_VAULTS),
+  },
+  [CHAIN.OPTIMISM]: {
+    // USD and BTC accountants deployed 2026-03-31; the ETH vault held only dust on Optimism before
+    start: '2026-04-01',
+    vaults: [
+      { ...LIQUID_VAULTS.ETHVault, version: 'v1' },
+      { ...LIQUID_VAULTS.USDVault, version: 'v1' },
+      LIQUID_VAULTS.BTCVault,
+    ],
+  },
+}
+
 const MetricLabels = {
-  WITHDRAW_FEES: 'Vault Withdraw Fees',
   MANAGEMENT_FEES: METRIC.MANAGEMENT_FEES,
-  stETH_STAKING_REWARDS: 'stETH Staking Rewards',
-  EIGEN_STAKING_REWARDS: 'EigenLayer Staking Rewards',
-  SSV_STAKING_REWARDS: 'SSV Staking Rewards',
-  OBOL_STAKING_REWARDS: 'Obol Staking Rewards',
-  ETH_STAKING_REWARDS: 'Core ETH Staking Rewards',
-  TOKEN_BUY_BACK: METRIC.TOKEN_BUY_BACK,
+  VAULT_YIELD: 'Liquid Vaults Yield',
+  VAULT_YIELD_TO_DEPOSITORS: 'Liquid Vaults Yield To Depositors',
+  stETH_STAKING_REWARDS: 'Liquid Vaults stETH Staking Rewards',
 }
 
 const getTotalSupply = async (options: FetchOptions, target: string) => {
@@ -74,7 +88,8 @@ const getStethFees = async (options: FetchOptions, totalSteth: number) => {
     target: STETH,
     eventAbi: "event TokenRebased(uint256 indexed reportTimestamp,uint256 timeElapsed,uint256 preTotalShares,uint256 preTotalEther,uint256 postTotalShares,uint256 postTotalEther,uint256 sharesMintedAsFees)",
   });
-  const lastRebaseLog = stethRebaseLogs[0]
+  if (stethRebaseLogs.length === 0) return 0;
+  const lastRebaseLog = stethRebaseLogs[stethRebaseLogs.length - 1];
   const exchangeRateBefore = Number(lastRebaseLog.preTotalEther) / Number(lastRebaseLog.preTotalShares);
   const exchangeRateAfter = Number(lastRebaseLog.postTotalEther) / Number(lastRebaseLog.postTotalShares);
   const stethShares = totalSteth / exchangeRateBefore
@@ -88,7 +103,6 @@ const getTotalSteth = async (options: FetchOptions) => {
   const STETH = ADDRESSES.ethereum.STETH
   const KARAK_WSTETH = "0xa3726beDFD1a8AA696b9B4581277240028c4314b"
   const SYMBIOTIC_WSTETH = "0xC329400492c6ff2438472D4651Ad17389fCb843a"
-  const DEVAMP = "0x9FFDF407cDe9a93c47611799DA23924Af3EF764F"
   const WEETHS = "0x917ceE801a67f933F2e6b33fC0cD1ED2d5909D88"
   const WEETHK = "0x7223442cad8e9cA474fC40109ab981608F8c4273"
   const WEETHK_HOLDER = "0xFdc479a18d06e2721d17024b549f3f6173a68805"
@@ -99,7 +113,7 @@ const getTotalSteth = async (options: FetchOptions) => {
     params: [1000000000],
   }));
 
-  const STETH_HOLDERS = [DEVAMP, WEETHS, WEETHK]
+  const STETH_HOLDERS = [WEETHS, WEETHK]
   var totalSteth = BigInt(0);
   for (const holder of STETH_HOLDERS) {
     const stethHolding = await options.api.call({
@@ -150,231 +164,62 @@ const getPayoutDetails = async (options: FetchOptions, target: string) => {
   return [asset_eth, rate_eth];
 };
 
-const getSsvRevenue = async (options: FetchOptions) => {
-  const logs = await options.getLogs({
-    target: SSV,
-    eventAbi: "event Transfer(address indexed from, address indexed to, uint256 value)",
-    topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", null as any, ethers.zeroPadValue("0xd1208cC82765aA4dc696117D26f37388B6Dcb6D5", 32)],
-  })
-  let ssv_revenue = 0;
-  for (const log of logs) {
-    if (log.from.toLowerCase() === "0x8fb66F38cF86A3d5e8768f8F1754A24A6c661Fb8".toLowerCase()) {
-      ssv_revenue += +Number(log.value);
-    }
-    else {
-      ssv_revenue += +Number(log.value) * 0.8;
-    }
-  }
-  return BigInt(ssv_revenue);
-}
+// Depositor yield = shares outstanding at the start of the day x growth of the accountant's getRate().
+// getRate() is net of fees: management fees accrue in feesOwedInBase and leave the vault on claimFees.
+// Counted per chain with that chain's own share supply and accountant: shares bridged between Ethereum and
+// Optimism are burned on one chain and minted on the other, so the two supplies never overlap.
+//
+// Not counted for the weETH-backed vaults: Liquid ETH (both chains), Super Symbiotic LRT (weETHs
+// 0x917ceE801a67f933F2e6b33fC0cD1ED2d5909D88) and King Karak LRT (weETHk 0x7223442cad8e9cA474fC40109ab981608F8c4273).
+// Their yield is the eETH staking reward on the weETH they hold, and fees/ether-fi-stake already books the staking
+// rewards on all eETH, so counting it here would show the same rewards twice under the ether.fi parent.
+// On 2026-12-05 Liquid ETH had 427.8k weETH supplied on Aave v3 core, about 3.5x the vault's own value on Ethereum
+// (a leveraged weETH position). The stETH held by weETHs and weETHk is not eETH and is counted from the Lido rebase below.
+const WEETH_BACKED_VAULTS = [LIQUID_VAULTS.ETHVault.target];
 
-const getObolRevenue = async (options: FetchOptions) => {
-  const logs = await options.getLogs({
-    target: OBOL,
-    eventAbi: "event Transfer(address indexed from, address indexed to, uint256 value)",
-    topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", null as any, ethers.zeroPadValue("0x0c83EAe1FE72c390A02E426572854931EefF93BA", 32)],
-  })
-  const obol_revenue = logs.reduce((acc, log) => acc + Number(log.value), 0);
-  return BigInt(obol_revenue);
-}
-
-const getWithdrawalFees = async (options: FetchOptions) => {
-  const logs = await options.getLogs({
-    target: EETH,
-    eventAbi: "event Transfer(address indexed from, address indexed to, uint256 value)",
-    topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", ethers.zeroPadValue("0x7d5706f6ef3F89B3951E23e557CDFBC3239D4E2c", 32), ethers.zeroPadValue("0x2f5301a3D59388c509C65f8698f521377D41Fd0F", 32)],
-  })
-  const withdrawal_fees = logs.reduce((acc, log) => acc + Number(log.value), 0);
-  return BigInt(withdrawal_fees);
-}
-
-const getMiscStakingRevenue = async (options: FetchOptions) => {
-  const logs = await options.getLogs({
-    target: "0x35fA164735182de50811E8e2E824cFb9B6118ac2", //eETH as WETH
-    eventAbi: "event Transfer(address indexed from, address indexed to, uint256 value)",
-    topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", null as any, ethers.zeroPadValue("0x0c83EAe1FE72c390A02E426572854931EefF93BA", 32)],
+const addVaultYield = async (options: FetchOptions, dailyFees: Balances, dailySupplySideRevenue: Balances) => {
+  const vaults: { target: string, accountant: string }[] = [
+    ...chainConfig[options.chain].vaults.filter((v) => !WEETH_BACKED_VAULTS.includes(v.target)),
+    ...(options.chain === CHAIN.ETHEREUM ? ETHEREUM_YIELD_ONLY_VAULTS : []),
+  ];
+  const targets = vaults.map((v) => v.target);
+  const accountants = vaults.map((v) => v.accountant);
+  const [supplies, decimals, bases, ratesBefore, ratesAfter] = await Promise.all([
+    options.fromApi.multiCall({ abi: 'uint256:totalSupply', calls: targets, permitFailure: true }),
+    options.api.multiCall({ abi: 'uint8:decimals', calls: targets, permitFailure: true }),
+    options.api.multiCall({ abi: 'address:base', calls: accountants, permitFailure: true }),
+    options.fromApi.multiCall({ abi: 'uint256:getRate', calls: accountants, permitFailure: true }),
+    options.toApi.multiCall({ abi: 'uint256:getRate', calls: accountants, permitFailure: true }),
+  ]);
+  vaults.forEach((_, i) => {
+    // No supply at the start of the day: vault not deployed yet or empty, nothing to book
+    if (!supplies[i] || BigInt(supplies[i]) === 0n) return;
+    if (!decimals[i] || !bases[i] || !ratesBefore[i] || !ratesAfter[i])
+      throw new Error(`ether.fi liquid: failed to read rate for active vault ${vaults[i].target} on ${options.chain}`);
+    const yieldRaw = BigInt(supplies[i]) * (BigInt(ratesAfter[i]) - BigInt(ratesBefore[i])) / (10n ** BigInt(decimals[i]));
+    dailyFees.add(bases[i], yieldRaw, MetricLabels.VAULT_YIELD);
+    dailySupplySideRevenue.add(bases[i], yieldRaw, MetricLabels.VAULT_YIELD_TO_DEPOSITORS);
   });
-  const logs2 = await options.getLogs({
-    target: EIGEN,
-    eventAbi: "event Transfer(address indexed from, address indexed to, uint256 value)",
-    topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", null as any, ethers.zeroPadValue("0x0c83EAe1FE72c390A02E426572854931EefF93BA", 32)],
-  });
-
-  const wethRevenue = logs.reduce((acc, log) => acc + Number(log.value), 0);
-  const eigenRevenue = logs2.reduce((acc, log) => acc + Number(log.value), 0);
-  return {
-    wethRevenue: BigInt(wethRevenue),
-    eigenRevenue: BigInt(eigenRevenue),
-  };
-}
-
-const getAdditionalRevenueStreams = async (options: FetchOptions) => {
-  const query = `
-    with 
-    
-    -- Restaking rewards from Eigenlayer via restaker contract
-    restaking_rewards as (
-        select 
-            'restaking_rewards' as revenue_source,
-            sum(((0.035 * token_balance_usd) * 0.038)/365) as revenue_usd
-        from 
-        dune.ether_fi.result_aum
-        where address in (0x1B7a4C3797236A1C37f8741c0Be35c2c72736fFf, 0x917cee801a67f933f2e6b33fc0cd1ed2d5909d88)
-        and lower(token_symbol) like '%steth%'
-        and day = date(from_unixtime(${options.startOfDay})) 
-        and token_balance_usd > 0
-    ),
-
-     -- ether.fi buybacks (counted as holders revenue)
-     buybacks as (
-         select 
-             'buybacks' as revenue_source,
-             sum(amount_usd) as revenue_usd
-         from (
-             select 
-                 amount_usd
-             from 
-             dex_aggregator.trades 
-             where blockchain = 'ethereum'
-             and taker = 0x2f5301a3D59388c509C65f8698f521377D41Fd0F 
-             and TIME_RANGE
-
-             union all 
-
-             select 
-                 amount_usd
-             from (
-                 values 
-                     ('offchain', cast('2024-07-31' as timestamp), 'ETHFI', 64824.120603, 'USDC', 129000, 129000, 0x, 0x),
-                     ('offchain', cast('2024-08-31' as timestamp), 'ETHFI', 83333.3333333, 'USDC', 110000, 110000, 0x, 0x),
-                     ('offchain', cast('2024-09-30' as timestamp), 'ETHFI', 48295.4545455, 'USDC', 85000, 85000, 0x, 0x),
-                     ('offchain', cast('2024-10-31' as timestamp), 'ETHFI', 81944.4444444, 'USDC', 118000, 118000, 0x, 0x),
-                     ('offchain', cast('2024-11-30' as timestamp), 'ETHFI', 68093.385214, 'USDC', 175000, 175000, 0x, 0x),
-                     ('offchain', cast('2024-12-31' as timestamp), 'ETHFI', 82949.3087558, 'USDC', 180000, 180000, 0x, 0x),
-                     ('offchain', cast('2025-01-31' as timestamp), 'ETHFI', 100000, 'USDC', 165000, 165000, 0x, 0x),
-                     ('offchain', cast('2025-02-28' as timestamp), 'ETHFI', 126429.975704, 'USDC', 120000, 120000, 0x, 0x),
-                     ('offchain', cast('2025-03-31' as timestamp), 'ETHFI', 181716.860902, 'USDC', 105000, 105000, 0x, 0x),
-                     ('offchain', cast('2025-04-30' as timestamp), 'ETHFI', 203245.147522, 'USDC', 120000, 120000, 0x, 0x)
-             ) as tmp_table (project, block_time, token_bought_symbol, token_bought_amount, token_sold_symbol, token_sold_amount, amount_usd, taker, tx_hash)
-             where block_time >= from_unixtime(${options.startTimestamp})
-             and block_time < from_unixtime(${options.endTimestamp})
-         )
-     )
-     
-     -- Combine all revenue sources
-     select revenue_source, revenue_usd from restaking_rewards
-     union all
-     select revenue_source, revenue_usd from buybacks`;
-
-  const result = await queryDuneSql(options, query);
-  const revenues = {
-    restakingRewards: 0,
-    buybacks: 0
-  };
-
-  if (result && result.length > 0) {
-    result.forEach((row: any) => {
-      switch (row.revenue_source) {
-        case 'restaking_rewards':
-          revenues.restakingRewards = Number(row.revenue_usd || 0);
-          break;
-        case 'buybacks':
-          revenues.buybacks = Number(row.revenue_usd || 0);
-          break;
-      }
-    });
-  }
-  return revenues;
-}
+};
 
 /**
- * EtherFi Revenue Stream Categories:
- * 
- * STAKING_REWARDS: Consolidated category including:
- *   - Core ETH staking protocol fees (10% to protocol, 90% to stakers)
- *   - Eigenlayer restaking rewards from L2 claims (~11% to protocol, rest to stakers) 
- *   - Restaking rewards from stETH holdings in restaker contracts (protocol only)
- *   - Lido stETH rebasing rewards (2.5% to protocol, rest to stakers)
- *   - SSV/OBOL rewards for running validators (protocol only)
- *   - Direct token transfers and miscellaneous earnings (protocol only)
- * 
+ * EtherFi Liquid Revenue Stream Categories:
+ *
  * LIQUID_VAULT_FEES: Management fees from vault products (protocol only)
- * DEPOSIT_WITHDRAW_FEES: Withdrawal fees from vault operations (protocol only)  
- * TOKEN_BUY_BACK: ETHFI buybacks benefiting token holders (holders revenue)
- * 
+ * VAULT_YIELD: net yield paid to depositors, from accountant getRate() growth
+ *   (weETH-backed vaults excluded, ether.fi Stake already counts their staking rewards)
+ * stETH_STAKING_REWARDS: Lido stETH rebasing rewards on the weETHs/weETHk holdings
+ *   (2.5% to protocol, rest to vault depositors)
+ *
  * Note: Different revenue streams have different protocol vs supply side splits
  */
-const fetch = async (_a: any, _b: any, options: FetchOptions) => {
+const fetch = async (options: FetchOptions) => {
   const dailyFees = options.createBalances();
   const dailyRevenue = options.createBalances();
   const dailySupplySideRevenue = options.createBalances();
 
-  const totalSteth = await getTotalSteth(options);
-
-  // get total staking fees earned
-  let totalStakeFees = BigInt(0);
-  const protocolFeesLog = await options.getLogs({
-    target: LIQUIDITY_POOL,
-    eventAbi: "event ProtocolFeePaid(uint128 protocolFees)",
-  });
-
-  for (const log of protocolFeesLog) {
-    totalStakeFees += log.protocolFees;
-  }
-  const stethFees = await getStethFees(options, totalSteth);
-  const stethRevenue = totalSteth * 3.5 / 100 * 0.025 / 365
-
-  // Eigenlayer restaking rewards claimed weekly on Optimism L2
-  const optimismApi = new sdk.ChainApi({ chain: 'optimism' });
-  const restakingRewardsEigen = BigInt(await optimismApi.call({
-    target: '0xAB7590CeE3Ef1A863E9A5877fBB82D9bE11504da',
-    abi: 'function categoryTVL(string _category) view returns (uint256)',
-    params: [EIGEN]
-  }));
-  const eigenFeesTotal = restakingRewardsEigen / BigInt(7); // Convert weekly to daily
-  const eigenRevenueShare = restakingRewardsEigen / BigInt(7 * 90) * BigInt(10); // ~11% protocol share
-  dailyFees.add(EIGEN, eigenFeesTotal, MetricLabels.EIGEN_STAKING_REWARDS);
-  dailyRevenue.add(EIGEN, eigenRevenueShare, MetricLabels.EIGEN_STAKING_REWARDS);
-  dailySupplySideRevenue.add(EIGEN, eigenFeesTotal - eigenRevenueShare, MetricLabels.EIGEN_STAKING_REWARDS);
-
-  // SSV token rewards for running SSV-based validators
-  const ssvRevenue = await getSsvRevenue(options);
-  dailyFees.add(SSV, ssvRevenue, MetricLabels.SSV_STAKING_REWARDS);
-  dailyRevenue.add(SSV, ssvRevenue, MetricLabels.SSV_STAKING_REWARDS);
-
-  // OBOL token rewards for running OBOL-based validators
-  const obolRevenue = await getObolRevenue(options);
-  dailyFees.add(OBOL, obolRevenue, MetricLabels.OBOL_STAKING_REWARDS);
-  dailyRevenue.add(OBOL, obolRevenue, MetricLabels.OBOL_STAKING_REWARDS);
-
-  // add withdrawal fees
-  const withdrawalFees = await getWithdrawalFees(options);
-  dailyFees.add(EETH, withdrawalFees, MetricLabels.WITHDRAW_FEES);
-  dailyRevenue.add(EETH, withdrawalFees, MetricLabels.WITHDRAW_FEES);
-
-  const { wethRevenue, eigenRevenue } = await getMiscStakingRevenue(options);
-  dailyRevenue.add(EETH, wethRevenue, MetricLabels.EIGEN_STAKING_REWARDS);
-  dailyFees.add(EETH, wethRevenue, MetricLabels.EIGEN_STAKING_REWARDS);
-  dailyRevenue.add(EIGEN, eigenRevenue, MetricLabels.EIGEN_STAKING_REWARDS);
-  dailyFees.add(EIGEN, eigenRevenue, MetricLabels.EIGEN_STAKING_REWARDS);
-
-  const additionalRevenues = await getAdditionalRevenueStreams(options);
-
-  // Restaking rewards calculated from stETH holdings in restaker contracts 
-  // (separate from L2 Eigen claims above - this is based on actual stETH restaked)
-  if (additionalRevenues.restakingRewards > 0) {
-    dailyRevenue.addUSDValue(additionalRevenues.restakingRewards, MetricLabels.EIGEN_STAKING_REWARDS);
-    dailyFees.addUSDValue(additionalRevenues.restakingRewards, MetricLabels.EIGEN_STAKING_REWARDS);
-  }
-
-  // ether.fi buybacks (counted as holders revenue)
-  const dailyHoldersRevenue = options.createBalances();
-  if (additionalRevenues.buybacks > 0) {
-    dailyHoldersRevenue.addUSDValue(additionalRevenues.buybacks, METRIC.TOKEN_BUY_BACK);
-  }
-
   // liquid earnings
-  for (const vault of Object.values(LIQUID_VAULTS)) {
+  for (const vault of chainConfig[options.chain].vaults) {
     let accountStateAbi = ''
     if (vault.version == 'v1') {
       accountStateAbi = accountStateV1Abi
@@ -384,64 +229,76 @@ const fetch = async (_a: any, _b: any, options: FetchOptions) => {
     const vaultState = await options.fromApi.call({
       abi: accountStateAbi,
       target: vault.accountant,
-      permitFailure: true
+      // some Ethereum accountants postdate its start
+      permitFailure: options.chain === CHAIN.ETHEREUM,
     });
 
     if (vaultState) {
-      const vaultFees = vaultState.managementFee / (100 * 100); // as fees are in basis points
-
+      // v1 accountants expose the bps as `platformFee`; v2 as `managementFee`.
+      const feeBps = vault.version === 'v1' ? vaultState.platformFee : vaultState.managementFee;
       const totalSupply_vault = await getTotalSupply(options, vault.target);
       const [asset_vault, rate_vault] = await getPayoutDetails(options, vault.accountant);
+      const vaultDecimals = await options.api.call({
+        target: vault.target,
+        abi: 'function decimals() view returns (uint8)',
+      });
+      // Keep math in bigint: 18-dec vault TVLs (~1e22) overflow Number precision.
+      const tvlBaseRaw = (BigInt(totalSupply_vault) * BigInt(rate_vault)) / (10n ** BigInt(vaultDecimals));
+      const dailyFeeRaw = (tvlBaseRaw * BigInt(feeBps)) / 10000n / BigInt(YEAR);
 
-      dailyFees.add(asset_vault, ((totalSupply_vault * rate_vault) / 1e18) * (vaultFees / YEAR), MetricLabels.MANAGEMENT_FEES);
-      dailyRevenue.add(asset_vault, ((totalSupply_vault * rate_vault) / 1e18) * (vaultFees / YEAR), MetricLabels.MANAGEMENT_FEES);
+      dailyFees.add(asset_vault, dailyFeeRaw, MetricLabels.MANAGEMENT_FEES);
+      dailyRevenue.add(asset_vault, dailyFeeRaw, MetricLabels.MANAGEMENT_FEES);
     }
   }
 
-  // stETH holding rewards from Lido rebasing (protocol keeps revenue portion, stakers get fees)
-  dailyFees.add(STETH, stethFees + stethRevenue, MetricLabels.stETH_STAKING_REWARDS);
-  dailyRevenue.add(STETH, stethRevenue, MetricLabels.stETH_STAKING_REWARDS); // Protocol share (2.5%)
-  dailySupplySideRevenue.add(STETH, stethFees, MetricLabels.stETH_STAKING_REWARDS); // Staker share (rebasing rewards)
+  await addVaultYield(options, dailyFees, dailySupplySideRevenue);
 
-  // Core staking protocol fees from eETH staking operations  
-  dailyRevenue.add(EETH, totalStakeFees, MetricLabels.ETH_STAKING_REWARDS);
-  dailyFees.add(EETH, totalStakeFees * BigInt(10), MetricLabels.ETH_STAKING_REWARDS); // 10x for total staking rewards
-  dailySupplySideRevenue.add(EETH, totalStakeFees * BigInt(9), MetricLabels.ETH_STAKING_REWARDS); // ~90% to stakers
+  // stETH holding rewards from Lido rebasing (protocol keeps revenue portion, vault depositors get fees).
+  // weETHs and weETHk are left out of addVaultYield, so their stETH rebase is counted here.
+  if (options.chain === CHAIN.ETHEREUM) {
+    const totalSteth = await getTotalSteth(options);
+    const stethFees = await getStethFees(options, totalSteth);
+    const stethRevenue = totalSteth * 3.5 / 100 * 0.025 / 365
+    dailyFees.add(STETH, stethFees + stethRevenue, MetricLabels.stETH_STAKING_REWARDS);
+    dailyRevenue.add(STETH, stethRevenue, MetricLabels.stETH_STAKING_REWARDS); // Protocol share (2.5%)
+    dailySupplySideRevenue.add(STETH, stethFees, MetricLabels.stETH_STAKING_REWARDS); // Depositor share (rebasing rewards)
+  }
 
   return {
     dailyFees,
     dailyRevenue,
     dailyProtocolRevenue: dailyRevenue,
     dailySupplySideRevenue,
-    dailyHoldersRevenue,
   };
 };
 
 const adapter: Adapter = {
   version: 1,
+  pullHourly: false,
+  // A vault's getRate() can fall (UltraUSD -1.41% on 2025-01-23, USD vault -0.04% on 2025-02-21): depositors lost value
+  // that day, so the yield, and with it fees and supply side revenue, is negative. Losses are counted, not clamped.
+  allowNegativeValue: true,
   fetch,
-  chains: [CHAIN.ETHEREUM],
-  dependencies: [Dependencies.DUNE],
-  start: '2024-03-13',
+  adapter: chainConfig,
   methodology: {
-    Fees: "Total rewards generated from all ether.fi services: ETH staking, Eigenlayer restaking, validator operations, liquid vaults",
-    Revenue: "Protocol's share of fees including management fees from staking/restaking, validator operations rewards, liquid vault management fees",
-    ProtocolRevenue: "Same as Revenue - all protocol earnings retained by ether.fi.",
-    SupplySideRevenue: "Portion of fees distributed to stakers, users, and liquidity providers.",
-    HoldersRevenue: "Token buybacks executed by ether.fi benefiting ETHFI token holders.",
+    Fees: "Yield generated by ether.fi liquid vaults: yield paid to depositors (accountant getRate growth), management fees, and stETH rewards on vault holdings. Excludes the depositor yield of the weETH-backed vaults (Liquid ETH, weETHs, weETHk), which is eETH staking reward already counted under ether.fi Stake.",
+    Revenue: "Protocol's share of fees including liquid vault management fees",
+    ProtocolRevenue: "Liquid vault management fees and the protocol's 2.5% share of stETH rewards on vault holdings, all retained by ether.fi.",
+    SupplySideRevenue: "Yield paid to vault depositors, measured as shares outstanding x daily growth of the accountant getRate() (net of fees), plus stETH rewards on vault holdings. Excludes the weETH-backed vaults (Liquid ETH, weETHs, weETHk), whose yield is eETH staking reward already counted under ether.fi Stake.",
   },
   breakdownMethodology: {
     Fees: {
-      [MetricLabels.ETH_STAKING_REWARDS]: 'All rewards from core ETH staking',
-      [MetricLabels.EIGEN_STAKING_REWARDS]: 'All rewards from EigenLayer staking & restaking.',
-      [MetricLabels.stETH_STAKING_REWARDS]: 'All rewards from stETH holding.',
-      [MetricLabels.SSV_STAKING_REWARDS]: 'All rewards from SSV network staking.',
-      [MetricLabels.OBOL_STAKING_REWARDS]: 'All rewards from Obol network staking.',
-      [MetricLabels.MANAGEMENT_FEES]: 'Management fees from liquid vault products',
-      [MetricLabels.WITHDRAW_FEES]: 'Withdrawal fees from vault operations',
+      [MetricLabels.MANAGEMENT_FEES]: 'Annualized management fees charged on the TVL of the liquid vaults on Ethereum and Optimism, prorated daily.',
+      [MetricLabels.VAULT_YIELD]: 'Yield earned by vault depositors: shares outstanding at the start of the day x the change in the accountant getRate() over the day. The rate is net of fees. Negative on days a vault loses value. Excludes the weETH-backed vaults (Liquid ETH, weETHs, weETHk).',
+      [MetricLabels.stETH_STAKING_REWARDS]: 'Lido rebasing rewards accrued on the stETH/wstETH held by the weETHs and weETHk vaults, including their restaked wstETH positions.',
     },
-    HoldersRevenue: {
-      [METRIC.TOKEN_BUY_BACK]: 'ETHFI token buybacks executed by ether.fi from protocol revenue',
+    Revenue: {
+      [MetricLabels.MANAGEMENT_FEES]: 'All liquid vault management fees are retained by the protocol.',
+      [MetricLabels.stETH_STAKING_REWARDS]: 'Protocol keeps a 2.5% share of the stETH staking rewards on vault holdings.',
+    },
+    SupplySideRevenue: {
+      [MetricLabels.VAULT_YIELD_TO_DEPOSITORS]: 'All vault yield reflected in getRate() goes to depositors. Excludes the weETH-backed vaults (Liquid ETH, weETHs, weETHk).',
+      [MetricLabels.stETH_STAKING_REWARDS]: 'stETH rebasing rewards passed on to vault depositors (everything above the 2.5% protocol share).',
     },
   }
 };

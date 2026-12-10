@@ -2,8 +2,12 @@ import { Adapter, Dependencies, FetchOptions } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
 import { queryDuneSql } from "../../helpers/dune";
 
-const fetch = async (_a: any, _b: any, options: FetchOptions) => {
+const fetch = async (options: FetchOptions) => {
 
+  // OI = oi_long + oi_short. Ostium is a pool venue: every trader position has the Liquidity
+  // Pool Vault on the other side, so long + short counts each open position once (the subgraph's
+  // open trades sum to longOI/shortOI), matching how the other pool venues are reported.
+  // This replaces an earlier max(long, short) * 2 estimate of total two-legged exposure.
   const volumeRes = await queryDuneSql(options, `
     WITH orders AS (
       SELECT * FROM query_5255724
@@ -18,23 +22,37 @@ const fetch = async (_a: any, _b: any, options: FetchOptions) => {
     oi_daily AS (
       SELECT
         date_trunc('day', executed_at) AS day,
+        is_buy,
         sum(
           sum(IF(trade_id = order_id, notional, 0))
           - sum(IF(trade_id <> order_id, notional, 0))
         ) OVER (
+          PARTITION BY is_buy
           ORDER BY date_trunc('day', executed_at)
           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
         ) AS open_interest
       FROM orders
-      WHERE executed_at <= from_unixtime(${options.endTimestamp})
-      GROUP BY 1
+      WHERE executed_at < from_unixtime(${options.endTimestamp})
+      GROUP BY 1, is_buy
+    ),
+    latest_oi_per_side AS (
+      SELECT is_buy, open_interest
+      FROM (
+        SELECT
+          is_buy,
+          open_interest,
+          row_number() OVER (PARTITION BY is_buy ORDER BY day DESC) AS rn
+        FROM oi_daily
+        WHERE day < from_unixtime(${options.endTimestamp})
+      )
+      WHERE rn = 1
     ),
     final_oi AS (
-      SELECT open_interest
-      FROM oi_daily
-      WHERE day <= from_unixtime(${options.endTimestamp})
-      ORDER BY day DESC
-      LIMIT 1
+      SELECT
+        (
+          sum(IF(is_buy, open_interest, 0)) + sum(IF(NOT is_buy, open_interest, 0))
+        ) AS open_interest
+      FROM latest_oi_per_side
     )
     SELECT 
       coalesce(v.daily_volume, 0) as volume,

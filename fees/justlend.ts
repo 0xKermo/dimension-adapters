@@ -3,8 +3,9 @@ import { Adapter, ChainBlocks, FetchOptions, FetchResultFees } from "../adapters
 import { CHAIN } from "../helpers/chains";
 import * as sdk from "@defillama/sdk";
 import { BigNumberish } from "ethers";
-import { fromHex, toHex } from "tron-format-address";
-import { httpGet } from "../utils/fetchURL";
+import { fetchURLAutoHandleRateLimit } from "../utils/fetchURL";
+
+const { tronToEvmAddress, evmToTronAddress } = sdk.util;
 
 interface IContext {
   currentTimestamp: number;
@@ -22,17 +23,44 @@ interface IAccrueInterestLog {
   interestAccumulated: BigNumberish;
   borrowIndexNew: BigNumberish;
   totalBorrowsNew: BigNumberish;
+  timestamp: number;
 }
 
-const fetch = async (timestamp: number, _: ChainBlocks, { createBalances, fromTimestamp, toTimestamp, }: FetchOptions): Promise<FetchResultFees> => {
-  const context = await getContext(timestamp, {}, { fromTimestamp, toTimestamp });
+// Reserve factor changes since the adapter's start date, from each jToken's `NewReserveFactor` events, e.g.
+// https://tronscan.org/#/transaction/ca6ff3841fc4ed3c20a737bb4f1c3b4134c0d934f7becadee1b6347298014a12
+// The list in getContext holds each market's factor before its first change here.
+const reserveFactorChanges: Record<string, { timestamp: number, factor: string }[]> = {
+  '0xea09611b57e89d67fbb33a516eb90508ca95a3e5': [{ timestamp: 1719651690, factor: '100000000000000000' }], // jUSDT, 2024-06-29
+  '0x6ef7c4870977c6a2543b0e8cf4f659af883c96dc': [{ timestamp: 1751168907, factor: '1000000000000000000' }], // jUSDJ, 2025-06-29
+  '0xcba95c5726a36046503570496e2c5a457ed7c008': [{ timestamp: 1711638504, factor: '1000000000000000000' }], // jWBTT, 2024-03-28
+  '0xa60befaf69b18090b762a83177f09831773967ea': [{ timestamp: 1731900567, factor: '200000000000000000' }], // jETH, 2024-11-18
+  '0x88bb336c70a33fe2506240a19826c2ad487ae6d8': [ // jUSDC
+    { timestamp: 1711638564, factor: '100000000000000000' }, // 2024-03-28
+    { timestamp: 1729827780, factor: '1000000000000000000' }, // 2024-10-25
+  ],
+  '0xe7f8a90ede3d84c7c0166bd84a4635e4675accfc': [{ timestamp: 1752460533, factor: '1000000000000000000' }], // old jUSDD, 2025-07-14
+  '0xddcbbcb2f17db034fc970fbd87ffa7da51bebbfc': [{ timestamp: 1787309226, factor: '1000000000000000000' }], // jETHB, 2026-08-21
+  '0x22163f4926c1b7e1d22dbbc76fbef7f54d364d87': [{ timestamp: 1719651690, factor: '100000000000000000' }], // jwstUSDT, 2024-06-29
+};
+
+// A factor change accrues interest at the old factor in its own transaction, so it applies to later blocks only.
+const getReserveFactor = (market: string, initialFactor: string, timestamp: number): number => {
+  const changes = (reserveFactorChanges[market.toLowerCase()] ?? []).filter((change) => timestamp > change.timestamp);
+  return Number(changes.length ? changes[changes.length - 1].factor : initialFactor) / 1e18;
+}
+
+const fetch = async ({ createBalances, fromTimestamp, toTimestamp, }: FetchOptions): Promise<FetchResultFees> => {
+  const context = await getContext(toTimestamp, {}, { fromTimestamp, toTimestamp });
   const dailyProtocolFees = createBalances();
   const dailyProtocolRevenue = createBalances();
   await getDailyProtocolFees(context, { dailyProtocolFees, dailyProtocolRevenue, });
-  const dailySupplySideRevenue = dailyProtocolFees.clone();
-  dailySupplySideRevenue.subtract(dailyProtocolRevenue);
+  const dailySupplySideRevenue = createBalances();
+  const tempBalance = dailyProtocolFees.clone();
+  tempBalance.subtract(dailyProtocolRevenue);
+  dailySupplySideRevenue.addBalances(tempBalance, 'Borrow Interest');
+
+  // Energy Rental market income is paid to sTRX and counted in fees/justlend-strx.ts
   return {
-    timestamp,
     dailyFees: dailyProtocolFees,
     dailyRevenue: dailyProtocolRevenue,
     dailyHoldersRevenue: 0,
@@ -63,7 +91,12 @@ const getContext = async (timestamp: number, _: ChainBlocks, { fromTimestamp, to
     ADDRESSES.tron.BUSD,
     'TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5',
     'TRFe3hT5oYhjSZ6f3ji5FJ7YCfrkWnHRvh',
-    'TGkxzkDKyMeq2T7edKnyjZoFypyzjkkssq'
+    'TGkxzkDKyMeq2T7edKnyjZoFypyzjkkssq',
+    'TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz', // new USDD
+    'TPFqcBAaaUMCSVRCqPaQ9QnzKhmuoLR6Rc', // USD1
+    'TYhWwKpw43ENFWBTGpzLHn3882f2au7SMi', // WBTC
+    'TUPM7K8REVzD2UdV4R5fe5M8XbnR2DdoJ6', // HTX
+    'TFNirp6PbqYE1ZTtWuCMUKJWLNZkoCoeFJ' // U
   ];
 
   const allMarketAddressess: string[] = [
@@ -85,9 +118,21 @@ const getContext = async (timestamp: number, _: ChainBlocks, { fromTimestamp, to
     '0x71169CC742905196D4ae1b6330e5366B5459A3dC',
     '0x5C78c77bbAD44c3EBD2088E6B7b5D5f01Bb0a8F5',
     '0xDDCBbCb2F17Db034fC970fBD87ffa7Da51bebbfC',
-    '0x22163f4926c1B7e1d22dBbC76FBEF7F54d364d87'
+    '0x22163f4926c1B7e1d22dBbC76FBEF7F54d364d87',
+    '0x65c9fede72ba73cd1b0dca2a974c070153dc6fcb',
+    '0x0dd3f1b2e5781688d5cf8c350050c5c236535642',
+    '0xdb856d6b452971e16b9fc85169b14b781aa5d442',
+    '0x22f39357b77c4a2459e362ae4c6a822028dbeacc',
+    '0x83cdb09fe143998ab7fe4ad59075443a3fdac1f9'
   ];
 
+  // The last five (new jUSDD, jUSD1, jWBTC, jHTX, jU) are `reserveFactorMantissa()` on each jToken, read on 2026-11-24. They match the
+  // `reserveFactorMantissa` in each market's first `JTokenStatus` event, and none has emitted `NewReserveFactor`:
+  // new jUSDD https://tronscan.org/#/transaction/94bccc83e179139bcc01f224d99abbfaa087c14e21f9e2764c3982fc5c41f1cc
+  // jUSD1 https://tronscan.org/#/transaction/0daac63db1386cbdff258b825713092fb8e6f4c580041cf8208a13d5d42f63e3
+  // jWBTC https://tronscan.org/#/transaction/95331fbc1530836e78241f718a88c2d0e877a6ef6d5a9d9fa11baa0bcbe5f797
+  // jHTX https://tronscan.org/#/transaction/77d5c962f50222510c164b458f67c6e75ce665bbfe33ced3b72d4eab0f1e04ee
+  // jU https://tronscan.org/#/transaction/0240530ead801fea1377f44a178b3b30b2de6b0e72388cfede5236e988faef68
   const reserveFactors: string[] = [
     '100000000000000000', '50000000000000000',
     '50000000000000000', '1000000000000000000',
@@ -98,7 +143,9 @@ const getContext = async (timestamp: number, _: ChainBlocks, { fromTimestamp, to
     '50000000000000000', '200000000000000000',
     '50000000000000000', '1000000000000000000',
     '100000000000000000', '100000000000000000',
-    '50000000000000000'
+    '50000000000000000', '50000000000000000',
+    '100000000000000000', '50000000000000000',
+    '300000000000000000', '100000000000000000'
   ]
 
   return {
@@ -114,14 +161,37 @@ const getContext = async (timestamp: number, _: ChainBlocks, { fromTimestamp, to
 };
 
 const endpoint = `https://api.trongrid.io`
-// TODO: check and replace code to fetch logs more than 200
-const getLogs = async (address: string, min_block_timestamp: number, max_block_timestamp: number) => {
-  const url = `${endpoint}/v1/contracts/${fromHex(address)}/events?event_name=AccrueInterest&min_block_timestamp=${min_block_timestamp}&max_block_timestamp=${max_block_timestamp}&limit=200`;
-  const res = await httpGet(url);
-  return res.data;
-}
-
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// public TronGrid 429s for longer than the default 3 tries, 5 s apart
+const TRONGRID_TRIES = 12;
+
+// TronGrid caps each events response at 200. On busy days a single market emits more than
+// 200 AccrueInterest events in a day (e.g. 398 on the USDT market on 2024-12-03), so a single
+// capped request silently drops the remainder and undercounts borrow interest. Paginate with
+// the fingerprint cursor.
+const getLogs = async (tronAddress: string, eventName: string, min_block_timestamp: number, max_block_timestamp: number) => {
+  let logs: any[] = [];
+  let fingerprint: string | undefined = undefined;
+  for (let page = 0; page < 200; page++) {
+    const params = [
+      `event_name=${eventName}`,
+      `min_block_timestamp=${min_block_timestamp}`,
+      `max_block_timestamp=${max_block_timestamp}`,
+      'order_by=block_timestamp,asc',
+      'limit=200',
+    ];
+    if (fingerprint) params.push(`fingerprint=${fingerprint}`);
+    const url = `${endpoint}/v1/contracts/${tronAddress}/events?${params.join('&')}`;
+    const res = await fetchURLAutoHandleRateLimit(url, TRONGRID_TRIES);
+    if (res?.success === false) throw new Error(`justlend: TronGrid events request failed for ${eventName} on ${tronAddress}`);
+    const events = res.data ?? [];
+    logs = logs.concat(events);
+    fingerprint = res.meta?.fingerprint;
+    if (!fingerprint || !events.length) break;
+    await delay(2500);
+  }
+  return logs;
+}
 const getDailyProtocolFees = async ({
   markets,
   underlyings,
@@ -134,46 +204,59 @@ const getDailyProtocolFees = async ({
   for (let i = 0; i < markets.length; i++) {
     const address = markets[i];
     await delay(2500)
-    const _logs = await getLogs(address, startBlock, endBlock);
+    const _logs = await getLogs(evmToTronAddress(address), 'AccrueInterest', startBlock, endBlock);
     logs = logs.concat(_logs);
     await delay(2500)
   }
 
   const raw_data: IAccrueInterestLog[] = logs.map((e: any) => {
     const x = e;
-    const address = toHex(x.contract_address);
+    const address = tronToEvmAddress(x.contract_address);
     return {
       market: address,
       cashPrior: x.result.cashPrior,
       interestAccumulated: x.result.interestAccumulated,
       borrowIndexNew: x.result.borrowIndex,
       totalBorrowsNew: x.result.totalBorrows,
+      timestamp: x.block_timestamp / 1000,
     }
   });
 
   raw_data.forEach((log: IAccrueInterestLog) => {
     const marketIndex = markets.findIndex((e: string) => e.toLowerCase() === log.market.toLowerCase());
     const underlying = underlyings[marketIndex].toLowerCase();
-    dailyProtocolFees.add(underlying, Number(log.interestAccumulated));
-    dailyProtocolRevenue.add(underlying, Number(log.interestAccumulated) * Number(reserveFactors[marketIndex]) / 1e18);
+    dailyProtocolFees.add(underlying, Number(log.interestAccumulated), 'Borrow Interest');
+    dailyProtocolRevenue.add(underlying, Number(log.interestAccumulated) * getReserveFactor(markets[marketIndex], reserveFactors[marketIndex], log.timestamp), 'Protocol Reserve Share');
   });
 };
 
-
 const adapter: Adapter = {
-  adapter: {
-    [CHAIN.TRON]: {
-      fetch: fetch,
-      start: '2023-11-19',
-      // runAtCurrTime: true,
-    },
-  },
+  version: 2,
+  pullHourly: true,
+  fetch,
+  chains: [CHAIN.TRON],
+  start: '2023-11-19',
+  // runAtCurrTime: true,
   methodology: {
-    Fees: "Total interest paid by borrowers",
-    Revenue: "Protocol's share of interest treasury",
-    ProtocolRevenue: "Protocol's share of interest into treasury",
+    Fees: "Total interest paid by borrowers across all lending markets",
+    Revenue: "Protocol's share of interest based on each market's reserve factor",
+    ProtocolRevenue: "Protocol's share of interest based on each market's reserve factor",
     HoldersRevenue: "No revenue distributed to JST holders",
-    SupplySideRevenue: "Interest paid to lenders in liquidity pools"
+    SupplySideRevenue: "Interest paid to lenders in liquidity pools",
+  },
+  breakdownMethodology: {
+    Fees: {
+      'Borrow Interest': 'Interest accrued from borrowers across all lending markets, calculated from AccrueInterest events',
+    },
+    Revenue: {
+      'Protocol Reserve Share': 'Portion of borrow interest kept by the protocol based on each market\'s reserve factor',
+    },
+    ProtocolRevenue: {
+      'Protocol Reserve Share': 'Portion of borrow interest kept by the protocol based on each market\'s reserve factor',
+    },
+    SupplySideRevenue: {
+      'Borrow Interest': 'Borrow interest distributed to lenders (total interest minus protocol reserve share)',
+    },
   }
 };
 

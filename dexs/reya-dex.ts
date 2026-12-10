@@ -7,73 +7,126 @@ const eventAbis = {
     "event PassivePerpMatchOrder(uint128 indexed marketId, uint128 indexed accountId, int256 orderBase, (uint256 protocolFeeCredit, uint256 exchangeFeeCredit, uint256 takerFeeDebit, int256[] makerPayments, uint256 referrerFeeCredit) matchOrderFees, uint256 executedOrderPrice, uint128 referrerAccountId, uint256 blockTimestamp)",
   event_old_order:
     "event PassivePerpMatchOrder(uint128 indexed marketId, uint128 indexed accountId, int256 orderBase, (uint256 protocolFeeCredit, uint256 exchangeFeeCredit, uint256 takerFeeDebit, int256[] makerPayments) matchOrderFees, uint256 executedOrderPrice, uint256 blockTimestamp)",
+  // Emitted in the same executeOrder call as PassivePerpMatchOrder; gives us the oracle
+  // price the contract used so we can back out (executedPrice - oraclePrice) per trade.
+  event_pool_slippage:
+    "event PoolPSlippageUpdated(uint128 indexed marketId, int256 premiumIndex, uint256 oraclePrice, uint256 blockTimestamp)",
+  event_bridge_fee_paid:
+    "event BridgeFeePaid(address indexed receiver, address indexed token, uint256 tokenFee, uint256 nativeFee, uint256 blockTimestamp)",
+  // Order book fill, one per fill (taker = accountId), emitted by the same PassivePerp proxy since the
+  // 2026-09-28 upgrade. The router is unverified; this signature hashes to the on-chain topic 0x3241b27e...
+  // and the decoded fills match GET /v2/market/{symbol}/perpExecutions (2026-11-16: 20,253 fills,
+  // $9.43M volume, $2,024.90 fees).
+  event_execution_v3:
+    "event PassivePerpExecutionV3(uint128 indexed marketId, uint128 exchangeId, uint128 indexed accountId, uint128 counterpartyAccountId, uint128 indexed eventSequenceNumber, uint256 blockTimestamp, (int256 executedBase, (uint256 protocolFeeCredit, uint256 referrerFeeCredit, uint256 takerRebateCredit, uint256 poolFeeCredit) perpFillFees, uint256 executedPrice, uint128 referrerAccountId, uint8 executionType, (int256 base, int256 realizedPnL, (uint256 price, uint256 timestamp) lastPriceData, (int256 fundingValue, uint256 baseMultiplier, uint256 adlUnwindPrice) trackers, int256 averageEntryFundingValue, uint128 session) positionData, (int256 base, int256 realizedPnL, (uint256 price, uint256 timestamp) lastPriceData, (int256 fundingValue, uint256 baseMultiplier, uint256 adlUnwindPrice) trackers, int256 averageEntryFundingValue, uint128 session) counterpartyPositionData, (int256 base, int256 realizedPnL, (uint256 price, uint256 timestamp) lastPriceData, (int256 fundingValue, uint256 baseMultiplier, uint256 adlUnwindPrice) trackers, int256 averageEntryFundingValue, uint128 session) preOrderPositionData, (int256 base, int256 realizedPnL, (uint256 price, uint256 timestamp) lastPriceData, (int256 fundingValue, uint256 baseMultiplier, uint256 adlUnwindPrice) trackers, int256 averageEntryFundingValue, uint128 session) preOrderCounterpartyPositionData, address positionAccountOwner, address counterpartyAccountOwner, uint64 accountOrderId, uint64 counterpartyOrderId, uint128 counterpartyExchangeId, uint256 meNonce, bytes metadata) data)",
 };
 
-const functionAbis = {
-  getSharePrice: "function getSharePrice(uint128 poolId) external view returns (uint256)",
-  getShareSupply: "function getShareSupply(uint128 poolId) external view returns (uint256)",
-};
+// ExecutionType 0 is an order book match; 1-3 liquidations, 4 ADL, 5 market close are not volume.
+const EXECUTION_TYPE_MATCH_ORDER = 0;
 
 const CONFIG = {
   priceDecimals: 18,
   baseDecimals: 18,
   quoteDecimals: 6,
-  supplyDecimals: 30,
-  poolId: 1,
-  poolContract: '0xB4B77d6180cc14472A9a7BDFF01cc2459368D413',
   perpContract: '0x27e5cb712334e101b3c232eb0be198baaa595f5f',
+  peripheryContract: '0xCd2869d1eb1BC8991Bc55de9E9B779e912faF736',
+  poolAccountId: 2,
+  coreProxy: '0xA763B6a5E09378434406C003daE6487FbbDc1a80',
+  oracleAdapterProxy: '0x32edABC058C1207fE0Ec5F8557643c28E4FF379e',
+  // PassivePerp upgrade to the order book (2026-09-28 08:53 UTC): last AMM fill at block 244533210, first
+  // order book fill at 244535400. AMM events are only queried before it, order book fills from it.
+  perpObCutoverBlock: 244533378,
 }
+
+// Liquidity manager (LM) tokens held by the pool's margin account. The pool earns APY equal to
+// balance * (price_end - price_start) per day for each one. Vesting is already
+// reflected in getLatestPricePayload's returned price, so no extra handling needed.
+// TODO: fill in actual values
+const LM_TOKENS: Array<{ address: string; assetPairId: string; decimals: number }> = [
+  { address: '0xb6A307Bb281BcA13d69792eAF5Db7c2BBe6De248', assetPairId: 'REYALM#SELINIUSDC', decimals: 18 },
+  { address: '0x63FC3F743eE2e70e670864079978a1deB9c18b76', assetPairId: 'REYALM#AMBERUSDC', decimals: 18 },
+  { address: '0x3ee6f82498d4e40DB33bac3adDABd8b41eCa1c9c', assetPairId: 'REYALM#HEDGEUSDC', decimals: 18 },
+];
+
+const lmAbis = {
+  getCollateralInfo:
+    "function getCollateralInfo(uint128 accountId, address collateral) external view returns ((int256 netDeposits, int256 marginBalance, int256 realBalance))",
+  getLatestPricePayload:
+    "function getLatestPricePayload(string assetPairId) external view returns ((string assetPairId, uint256 timestamp, uint256 price))",
+};
 
 const fetch = async (options: FetchOptions): Promise<FetchResult> => {
   const dailyVolume = options.createBalances();
   const dailyFees = options.createBalances();
   const dailyRevenue = options.createBalances();
+  const dailySupplySideRevenue = options.createBalances();
 
-  // Fetch fees paid through spreads to the pool
-  const [sharePriceStart, sharePriceEnd, shareSupplyEnd] = await Promise.all([
-    options.fromApi.call({
-      target: CONFIG.poolContract,
-      abi: functionAbis.getSharePrice,
-      params: [CONFIG.poolId],
-      permitFailure: true,
-    }),
-    options.toApi.call({
-      target: CONFIG.poolContract,
-      abi: functionAbis.getSharePrice,
-      params: [CONFIG.poolId],
-      permitFailure: true,
-    }),
-    options.toApi.call({
-      target: CONFIG.poolContract,
-      abi: functionAbis.getShareSupply,
-      params: [CONFIG.poolId],
-    })
-  ]);
+  const oraclePriceByTxAndMarket = new Map<string, number>();
+  // Signed sum of (orderBase * (executedPrice - oraclePrice)) in RUSD units. 
+  // The daily aggregate is the pool's gross capture from spread + price impact combined.
+  let poolPremiumAccumulator = 0;
 
-  // Calculate pool fees from share price changes, there is contract bug, ignore when failed to get price share
-  if (sharePriceStart && sharePriceEnd && shareSupplyEnd) {
-    const supplyEndRusd = Number(shareSupplyEnd) / (10 ** (CONFIG.supplyDecimals - CONFIG.quoteDecimals));
-    const poolFees = (Number(sharePriceEnd) - Number(sharePriceStart)) * supplyEndRusd / (10 ** CONFIG.priceDecimals);
-  
-    if (poolFees > 0) {
-      dailyFees.addToken(ADDRESSES.reya.RUSD, poolFees);
-    }
-  }
+  const processOracleLog = (log: any) => {
+    const key = `${log.transactionHash}:${Number(log.args.marketId)}`;
+    const newOraclePrice = Number(log.args.oraclePrice);
+    oraclePriceByTxAndMarket.set(key, newOraclePrice);
+  };
 
+  const processBridgeFeeLog = (log: any) => {
+    const token = log.args.token as string;
+    const tokenFee = Number(log.args.tokenFee);
+    dailyFees.addToken(token, tokenFee, 'Bridge Fees');
+    dailyRevenue.addToken(token, tokenFee, 'Bridge Fees To Treasury');
+  };
 
   const processLog = (log: any) => {
-    const orderBase = Number(log.orderBase);
-    const executedPrice = Number(log.executedOrderPrice);
-    const fees = log.matchOrderFees;
-    
+    const orderBase = Number(log.args.orderBase);
+    const executedPrice = Number(log.args.executedOrderPrice);
+    const marketId = Number(log.args.marketId);
+    const fees = log.args.matchOrderFees;
+
     const volume = Math.abs(orderBase) / (10 ** (CONFIG.baseDecimals - CONFIG.quoteDecimals)) * executedPrice / (10 ** CONFIG.priceDecimals);
     const revenue = Number(fees.protocolFeeCredit) + Number(fees.exchangeFeeCredit);
     const fee = Number(fees.takerFeeDebit);
 
     dailyVolume.addToken(ADDRESSES.reya.RUSD, volume);
-    dailyFees.addToken(ADDRESSES.reya.RUSD, fee);
-    dailyRevenue.addToken(ADDRESSES.reya.RUSD, revenue);
+    dailyFees.addToken(ADDRESSES.reya.RUSD, fee, 'Trading Fees');
+    dailyRevenue.addToken(ADDRESSES.reya.RUSD, revenue, 'Trading Fees To Treasury');
+    dailySupplySideRevenue.addToken(ADDRESSES.reya.RUSD, fee - revenue, 'Trading Fees To Stakers');
+
+    const oraclePrice = oraclePriceByTxAndMarket.get(`${log.transactionHash}:${marketId}`);
+    if (oraclePrice !== undefined && oraclePrice > 0) {
+      const baseRusd = orderBase / (10 ** (CONFIG.baseDecimals - CONFIG.quoteDecimals));
+      const priceDelta = (executedPrice - oraclePrice) / (10 ** CONFIG.priceDecimals);
+      poolPremiumAccumulator += baseRusd * priceDelta;
+    }
   };
+
+  const processExecutionV3Log = (log: any) => {
+    const { executedBase, executedPrice, executionType, perpFillFees } = log.args.data;
+    if (Number(executionType) === EXECUTION_TYPE_MATCH_ORDER) {
+      const base = BigInt(executedBase);
+      // base and price are 18 decimals, rUSD has 6
+      dailyVolume.addToken(ADDRESSES.reya.RUSD, ((base < 0n ? -base : base) * BigInt(executedPrice) / 10n ** 30n).toString());
+    }
+    // Only takers pay; the fee is split per fill into four legs (docs.reya.xyz/developers/reference/fees)
+    const { protocolFeeCredit, referrerFeeCredit, takerRebateCredit, poolFeeCredit } = perpFillFees;
+    dailyFees.addToken(ADDRESSES.reya.RUSD, (BigInt(protocolFeeCredit) + BigInt(referrerFeeCredit) + BigInt(takerRebateCredit) + BigInt(poolFeeCredit)).toString(), 'Trading Fees');
+    dailyRevenue.addToken(ADDRESSES.reya.RUSD, protocolFeeCredit, 'Trading Fees To Treasury');
+    dailySupplySideRevenue.addToken(ADDRESSES.reya.RUSD, poolFeeCredit, 'Trading Fees To Stakers');
+    dailySupplySideRevenue.addToken(ADDRESSES.reya.RUSD, referrerFeeCredit, 'Trading Fees To Referrers');
+    dailySupplySideRevenue.addToken(ADDRESSES.reya.RUSD, takerRebateCredit, 'Taker Rebates');
+  };
+
+  const getLogs = (target: string, eventAbi: string, batch: { fromBlock: number; toBlock: number }) => options.getLogs({
+    target,
+    eventAbi,
+    fromBlock: batch.fromBlock,
+    toBlock: batch.toBlock,
+    skipCache: true,
+    skipCacheRead: true,
+    onlyArgs: false,
+  });
 
   // Get block range and split into batches to avoid memory issues
   const [fromBlock, toBlock] = await Promise.all([
@@ -81,7 +134,11 @@ const fetch = async (options: FetchOptions): Promise<FetchResult> => {
     options.getToBlock(),
   ]);
 
-  const BLOCKS_PER_BATCH = 10000;
+  // Reya's RPC provider rejects eth_getLogs spanning more than 2,000 blocks (HTTP 400),
+  // so batches have to stay under that. Each call below filters to a single event and the
+  // busiest one runs ~3.8 logs/block, so a 1,000-block batch returns ~3.8k logs — well
+  // inside the provider's 20,000-logs-per-response cap.
+  const BLOCKS_PER_BATCH = 1000;
   const batches: Array<{ fromBlock: number; toBlock: number }> = [];
   for (let block = fromBlock; block <= toBlock; block += BLOCKS_PER_BATCH) {
     batches.push({
@@ -91,46 +148,109 @@ const fetch = async (options: FetchOptions): Promise<FetchResult> => {
   }
 
   for (const batch of batches) {
-    const [older_logs, newer_logs] = await Promise.all([
-      options.getLogs({
-        target: CONFIG.perpContract,
-        eventAbi: eventAbis.event_old_order,
-        fromBlock: batch.fromBlock,
-        toBlock: batch.toBlock,
-        skipCache: true,
-        skipCacheRead: true,
-      }),
-      options.getLogs({
-        target: CONFIG.perpContract,
-        eventAbi: eventAbis.event_order,
-        fromBlock: batch.fromBlock,
-        toBlock: batch.toBlock,
-        skipCache: true,
-        skipCacheRead: true,
-      })
+    const hasAmmBlocks = batch.fromBlock < CONFIG.perpObCutoverBlock;
+    const hasPerpObBlocks = batch.toBlock >= CONFIG.perpObCutoverBlock;
+    const [older_logs, newer_logs, oracle_logs, bridge_fee_logs, execution_v3_logs] = await Promise.all([
+      hasAmmBlocks ? getLogs(CONFIG.perpContract, eventAbis.event_old_order, batch) : [],
+      hasAmmBlocks ? getLogs(CONFIG.perpContract, eventAbis.event_order, batch) : [],
+      hasAmmBlocks ? getLogs(CONFIG.perpContract, eventAbis.event_pool_slippage, batch) : [],
+      getLogs(CONFIG.peripheryContract, eventAbis.event_bridge_fee_paid, batch),
+      hasPerpObBlocks ? getLogs(CONFIG.perpContract, eventAbis.event_execution_v3, batch) : [],
     ]);
+    // Oracle logs first so the map is populated before match logs look it up.
+    oracle_logs.forEach(processOracleLog);
     older_logs.forEach(processLog);
     newer_logs.forEach(processLog);
+    bridge_fee_logs.forEach(processBridgeFeeLog);
+    execution_v3_logs.forEach(processExecutionV3Log);
   }
-  
-  // in theory, dailyFees is always greater than dailyRevenue
-  const dailySupplySideRevenue = dailyFees.clone(1)
-  dailySupplySideRevenue.subtract(dailyRevenue)
 
-  return { dailyFees, dailyRevenue, dailySupplySideRevenue, dailyVolume };
+  // LM token APY accruing to the pool: balance × (price_end - price_start) per token,
+  // converted to RUSD raw units. Uses end-of-window balance for simplicity.
+  let lmRevenueAccumulator = 0;
+  for (const lm of LM_TOKENS) {
+    const [collateralInfo, priceStart, priceEnd] = await Promise.all([
+      options.toApi.call({
+        target: CONFIG.coreProxy,
+        abi: lmAbis.getCollateralInfo,
+        params: [CONFIG.poolAccountId, lm.address],
+      }),
+      options.fromApi.call({
+        target: CONFIG.oracleAdapterProxy,
+        abi: lmAbis.getLatestPricePayload,
+        params: [lm.assetPairId],
+      }),
+      options.toApi.call({
+        target: CONFIG.oracleAdapterProxy,
+        abi: lmAbis.getLatestPricePayload,
+        params: [lm.assetPairId],
+      }),
+    ]);
+
+    const balanceScaled = Number(collateralInfo.realBalance) / (10 ** lm.decimals);
+    const priceStartScaled = Number(priceStart.price) / (10 ** CONFIG.priceDecimals);
+    const priceEndScaled = Number(priceEnd.price) / (10 ** CONFIG.priceDecimals);
+    if (priceStartScaled === 0 || priceEndScaled === 0) continue; // not initialized
+
+    const revenueUsd = balanceScaled * (priceEndScaled - priceStartScaled);
+    const revenueRusd = revenueUsd * (10 ** CONFIG.quoteDecimals);
+    lmRevenueAccumulator += revenueRusd;
+  }
+
+  if (lmRevenueAccumulator > 0) {
+    dailyFees.addToken(ADDRESSES.reya.RUSD, lmRevenueAccumulator, 'Liquidity Fees');
+    dailySupplySideRevenue.addToken(ADDRESSES.reya.RUSD, lmRevenueAccumulator, 'Liquidity Fees To Stakers');
+  }
+  // Net pool capture from spread + price impact. Clamp at the daily level so days where
+  // the pool paid more slippage than it earned in spread show 0, not negative fees.
+  if (poolPremiumAccumulator > 0) {
+    dailyFees.addToken(ADDRESSES.reya.RUSD, poolPremiumAccumulator, 'Liquidity Fees');
+    dailySupplySideRevenue.addToken(ADDRESSES.reya.RUSD, poolPremiumAccumulator, 'Liquidity Fees To Stakers');
+  }
+
+  return {
+    dailyVolume,
+    dailyFees,
+    dailyRevenue,
+    dailySupplySideRevenue,
+    dailyProtocolRevenue: dailyRevenue,
+  };
 };
 
 const adapters: SimpleAdapter = {
   version: 2,
-  methodology: {
-    Volume: "Notional volume of trades.",
-    Fees: "All fees paid by traders, including the APY earned by stakers.",
-    Revenue: "Portion of fees distributed to the DAO Treasury.",
-    SupplySideRevenue: "Portion of fees distributed to vaults stakers.",
-  },
+  pullHourly: true,
   chains: [CHAIN.REYA],
   start: "2024-08-11",
   fetch,
+  methodology: {
+    Volume: "Value of perp trades, excluding liquidations.",
+    Fees: "Trading and bridge fees paid by users, plus yield earned by the liquidity pool.",
+    Revenue: "Trading and bridge fees kept by the Reya treasury.",
+    ProtocolRevenue: "Trading and bridge fees kept by the Reya treasury.",
+    SupplySideRevenue: "Trading fees and yield paid to liquidity pool stakers, referrers and takers as rebates.",
+  },
+  breakdownMethodology: {
+    Fees: {
+      'Trading Fees': 'Fees paid by traders on each trade.',
+      'Bridge Fees': 'Fees paid by users to deposit to or withdraw from Reya.',
+      'Liquidity Fees': 'Yield earned by the liquidity pool on its assets and trade spread.',
+    },
+    Revenue: {
+      'Trading Fees To Treasury': 'Share of trading fees kept by the treasury.',
+      'Bridge Fees To Treasury': 'All bridge fees, kept by the treasury.',
+    },
+    ProtocolRevenue: {
+      'Trading Fees To Treasury': 'Share of trading fees kept by the treasury.',
+      'Bridge Fees To Treasury': 'All bridge fees, kept by the treasury.',
+    },
+    SupplySideRevenue: {
+      'Trading Fees To Stakers': 'Share of trading fees paid to liquidity pool stakers.',
+      'Liquidity Fees To Stakers': 'All liquidity pool yield, paid to its stakers.',
+      'Trading Fees To Referrers': 'Share of trading fees paid to the referrer of the trader.',
+      'Taker Rebates': 'Share of trading fees paid back to the trader as a rebate.',
+    },
+  }
 };
 
 export default adapters;

@@ -36,10 +36,10 @@ const chains: Record<string, string> = {
   [CHAIN.MODE]: 'mode',
   [CHAIN.MERLIN]: 'merlin',
   [CHAIN.CORE]: 'core',
-  // [CHAIN.TAIKO]: 'taiko',
+  [CHAIN.TAIKO]: 'taiko',
   [CHAIN.ZKLINK]: 'zklink',
   [CHAIN.BITLAYER]: 'bitlayer',
-  // [CHAIN.BERACHAIN]: 'berachain',
+  [CHAIN.BERACHAIN]: 'berachain',
   [CHAIN.TON]: 'ton',
   [CHAIN.SUI]: 'sui',
   [CHAIN.UNICHAIN]: 'unichain',
@@ -60,7 +60,11 @@ const chains: Record<string, string> = {
   [CHAIN.SYSCOIN]: 'syscoin',
   // [CHAIN.BOBA_BNB]: 'boba-bsc',
   [CHAIN.FLARE]: 'flare',
-  [CHAIN.HEMI]: 'hemi'
+  [CHAIN.HEMI]: 'hemi',
+  [CHAIN.MONAD]: 'monad',
+  [CHAIN.MEGAETH]: 'megaeth',
+  [CHAIN.PLASMA]: 'plasma',
+  [CHAIN.HYPERLIQUID]: 'hyper-evm',
 };
 
 interface ApiResponse {
@@ -70,14 +74,20 @@ interface ApiResponse {
   total_transaction_count: string;
 }
 
+const mispricedDays: Record<string, string[]> = {
+  [CHAIN.BSC]: ['2026-10-31'],
+}
+
 async function sleep(time: number) {
   return new Promise((resolve) => setTimeout(resolve, time * 1000))
 }
 
 const fetch = async (options: FetchOptions): Promise<FetchResult> => {
+  if (mispricedDays[options.chain]?.includes(options.dateString)) return { dailyVolume: 0 }
+
   await sleep(Math.floor(Math.random() * 5) + 1)
 
-  const data: ApiResponse = await fetchURL(`https://api.rubic.exchange/api/stats/defilama_onchain?date=${options.startTimestamp}&network=${chains[options.chain]}`);
+  const data: ApiResponse = await fetchURL(`https://api.rubic.exchange/api/stats/defilama_onchain?date=${options.startOfDay}&network=${chains[options.chain]}`);
 
   return {
     dailyVolume: data?.daily_volume_in_usd || '0',
@@ -85,7 +95,7 @@ const fetch = async (options: FetchOptions): Promise<FetchResult> => {
 };
 
 const adapter: SimpleAdapter = {
-  version: 2,
+  version: 1,
   adapter: {
     ...Object.entries(chains).reduce((acc, [key]) => {
       return {

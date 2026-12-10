@@ -12,7 +12,6 @@ export type ChainEndpoints = {
 
 export type FetchResultBase = {
   timestamp?: number;
-  block?: number;
 };
 
 export type FetchResultV2 = {
@@ -33,23 +32,36 @@ export type FetchOptions = {
   toTimestamp: number;
   fromTimestamp: number;
   startOfDay: number;
+  /** First block in the window, inclusive for event queries. */
   getFromBlock: () => Promise<number>;
   getToBlock: () => Promise<number>;
   chain: string,
   api: ChainApi,
+  /** Reads state at the block immediately before the window. */
   fromApi: ChainApi,
   toApi: ChainApi,
   startTimestamp: number,
   endTimestamp: number,
+  /** Alias for getFromBlock. */
   getStartBlock: () => Promise<number>,
   getEndBlock: () => Promise<number>,
   dateString: string,
   preFetchedResults?: any,
-  moduleUID: string,  // randomly generated unique identifier for the module, useful for caching
+  moduleUID: string,  // randomly generated unique identifier for the module, useful for caching (used only for batch processing dune queries for now)
   startOfDayId?: string, // id used in some subgraphs to identify daily data, usually it's the startOfDay timestamp divided by 86400
+  metadata?: {
+    [key: string]: any
+    adapterType?: string
+    protocolName?: string
+    name?: string
+    id?: string
+    runType?: string
+    isHourlyAdapter?: boolean
+  }
 }
 
 export type FetchGetLogsOptions = {
+  maxBlockRange?: number,
   eventAbi?: string,
   topic?: string,
   target?: string,
@@ -63,29 +75,30 @@ export type FetchGetLogsOptions = {
   skipCacheRead?: boolean,
   skipCache?: boolean,
   skipIndexer?: boolean,
-  topics?: string[],
+  onlyIndexer?: boolean,
+  topics?: (string | null)[],
   noTarget?: boolean,
   parseLog?: boolean,
+  allowParseFailure?: boolean,
+  processor?: (logs: any[]) => Promise<void> | void,
+  debugMode?: boolean,
 }
-
-export type Fetch = (
-  timestamp: number,
-  chainBlocks: ChainBlocks,
-  options: FetchOptions,
-) => Promise<FetchResult>;
 
 export type FetchV2 = (
   options: FetchOptions,
 ) => Promise<FetchResultV2>;
 
-export type IStartTimestamp = () => Promise<number>
 
 export type BaseAdapterChainConfig = {
-  start?: IStartTimestamp | number | string; // date can be in "YYYY-MM-DD" format -  indicates when the adapter can start fetching data
-  deadFrom?: IStartTimestamp | number | string; // date can be in "YYYY-MM-DD" format - indicates when the adapter should stop fetching data
-  fetch?: Fetch | FetchV2;
+  start?: string; // date can be in "YYYY-MM-DD" format -  indicates when the adapter can start fetching data
+  deadFrom?: string; // date can be in "YYYY-MM-DD" format - indicates when the adapter should stop fetching data
+  fetch?: FetchV2;
   runAtCurrTime?: boolean;
 }
+
+export const whitelistedBaseAdapterKeys = new Set([
+  'start', 'deadFrom', 'fetch', 'runAtCurrTime'
+])
 
 export type BaseAdapter = {
   [chain: string]: BaseAdapterChainConfig
@@ -104,6 +117,7 @@ export enum Dependencies {
 
 
 export type AdapterBase = {
+  note?: string; // a note will be shown when running
   timetravel?: boolean
   isExpensiveAdapter?: boolean,
   dependencies?: Dependencies[]
@@ -114,26 +128,22 @@ export type AdapterBase = {
   doublecounted?: boolean;
   methodology?: string | IJSON<string>;
   breakdownMethodology?: Record<string, string | IJSON<string>>;
-  fetch?: Fetch | FetchV2;
+  unknownBreakdownMethodology?: Record<string, string | IJSON<string>>;
+  fetch?: FetchV2;
   chains?: (string | [string, BaseAdapterChainConfig])[]
   prefetch?: FetchV2;
   runAtCurrTime?: boolean;
-  start?: IStartTimestamp | number | string; // date can be in "YYYY-MM-DD" format
-  _randomUID?: string; // sometimes fee & volume adapters share the same code, we can optimize the run by caching the results
+  start?: string; // date can be in "YYYY-MM-DD" format
+  _randomUID?: string; // sometimes fee & volume adapters share the same code, we can optimize the run by caching the results - We stopped caching these results but left as is as it is used in batching dune queries, we can re-use it later if needed
   pullHourly?: boolean;
+  skipBreakdownValidation?: boolean; // this is to skip the validation that requires at least one of dailyRevenue, dailySupplySideRevenue or dailyProtocolRevenue to be present when dailyFees is present, this is useful for some adapters that have a breakdown in their dailyFees but dont have a clear way to attribute the fees to either supply side or protocol revenue
 }
 
 export type SimpleAdapter = AdapterBase & {
   adapter?: BaseAdapter
 }
 
-export type BreakdownAdapter = AdapterBase & {  // do not use this, this is deprecated
-  breakdown: {
-    [version: string]: BaseAdapter
-  };
-};
-
-export type Adapter = SimpleAdapter | BreakdownAdapter;
+export type Adapter = SimpleAdapter;
 export type FetchResponseValue = string | number | Balances;
 
 /**
@@ -143,55 +153,52 @@ export type FetchResponseValue = string | number | Balances;
 // VOLUME
 export type FetchResultVolume = FetchResultBase & {
   dailyVolume?: FetchResponseValue
-  totalVolume?: FetchResponseValue
   shortOpenInterestAtEnd?: FetchResponseValue
   longOpenInterestAtEnd?: FetchResponseValue
   openInterestAtEnd?: FetchResponseValue
   dailyBridgeVolume?: FetchResponseValue
-  totalBridgeVolume?: FetchResponseValue
   dailyNormalizedVolume?: FetchResponseValue
   dailyActiveLiquidity?: FetchResponseValue
 };
 
 // FEES
 export type FetchResultFees = FetchResultBase & {
-  totalFees?: FetchResponseValue;
   dailyFees?: FetchResponseValue;
   dailyUserFees?: FetchResponseValue;
-  totalRevenue?: FetchResponseValue;
   dailyRevenue?: FetchResponseValue;
   dailyProtocolRevenue?: FetchResponseValue;
   dailyHoldersRevenue?: FetchResponseValue;
   dailySupplySideRevenue?: FetchResponseValue;
-  totalProtocolRevenue?: FetchResponseValue;
-  totalSupplySideRevenue?: FetchResponseValue;
-  totalUserFees?: FetchResponseValue;
   dailyBribesRevenue?: FetchResponseValue;
   dailyTokenTaxes?: FetchResponseValue;
-  totalHoldersRevenue?: FetchResponseValue;
   dailyOtherIncome?: FetchResponseValue;
-  totalOtherIncome?: FetchResponseValue;
   dailyOperatingIncome?: FetchResponseValue;
-  totalOperatingIncome?: FetchResponseValue;
   dailyNetIncome?: FetchResponseValue;
-  totalNetIncome?: FetchResponseValue;
 };
 
 // INCENTIVES
 export type FetchResultIncentives = FetchResultBase & {
   tokenIncentives?: FetchResponseValue
+  dailyTokenIncentives?: FetchResponseValue
 };
 
 // AGGREGATORS
 export type FetchResultAggregators = FetchResultBase & {
   dailyVolume?: FetchResponseValue
-  totalVolume?: FetchResponseValue
+};
+
+export type FetchResultActiveUsers = FetchResultBase & {
+  dailyActiveUsers?: FetchResponseValue;
+  dailyTransactionsCount?: FetchResponseValue;
+  dailyGasUsed?: FetchResponseValue;
+};
+
+export type FetchResultNewUsers = FetchResultBase & {
+  dailyNewUsers?: FetchResponseValue;
 };
 
 // OPTIONS
 export type FetchResultOptions = FetchResultBase & {
-  totalPremiumVolume?: FetchResponseValue
-  totalNotionalVolume?: FetchResponseValue
   dailyPremiumVolume?: FetchResponseValue
   dailyNotionalVolume?: FetchResponseValue
   shortOpenInterestAtEnd?: FetchResponseValue
@@ -199,6 +206,19 @@ export type FetchResultOptions = FetchResultBase & {
   openInterestAtEnd?: FetchResponseValue
 };
 
+// LIQUIDATIONS
+export type FetchResultLiquidations = FetchResultBase & {
+  dailyCollateralLiquidated?: FetchResponseValue
+  dailyLiquidationVolume?: FetchResponseValue
+};
+
+// BRIDGES
+export type FetchResultBridges = FetchResultBase & {
+  dailyOutgoingVolume?: FetchResponseValue
+  dailyIncomingVolume?: FetchResponseValue
+  dailyOutgoingTxCount?: FetchResponseValue
+  dailyIncomingTxCount?: FetchResponseValue
+};
 
 export enum AdapterType {
   FEES = 'fees',
@@ -213,18 +233,25 @@ export enum AdapterType {
   AGGREGATOR_DERIVATIVES = 'aggregator-derivatives',
   BRIDGE_AGGREGATORS = 'bridge-aggregators',
   NORMALIZED_VOLUME = 'normalized-volume',
+  NFT_VOLUME = 'nft-volume',
+  ACTIVE_USERS = 'active-users',
+  NEW_USERS = 'new-users',
+  LIQUIDATIONS = 'liquidations',
+  BRIDGES = 'bridges',
 }
 
-export type FetchResult = FetchResultVolume & FetchResultFees & FetchResultAggregators & FetchResultOptions & FetchResultIncentives
+export type FetchResult = FetchResultVolume & FetchResultFees & FetchResultAggregators & FetchResultOptions & FetchResultIncentives & FetchResultActiveUsers & FetchResultNewUsers & FetchResultLiquidations & FetchResultBridges
 
 export const whitelistedDimensionKeys = new Set([
   'startTimestamp', 'chain', 'timestamp', 'block',
 
-  'dailyVolume', 'totalVolume', 'shortOpenInterestAtEnd', 'longOpenInterestAtEnd', 'openInterestAtEnd', 'dailyBridgeVolume', 'totalBridgeVolume', 'dailyNormalizedVolume', 'dailyActiveLiquidity',
-  'totalFees', 'dailyFees', 'dailyUserFees', 'totalRevenue', 'dailyRevenue', 'dailyProtocolRevenue', 'dailyHoldersRevenue', 'dailySupplySideRevenue', 'totalProtocolRevenue', 'totalSupplySideRevenue', 'totalUserFees', 'dailyBribesRevenue', 'dailyTokenTaxes', 'totalHoldersRevenue',
-  'tokenIncentives',
-  'dailyOtherIncome', 'totalOtherIncome', 'dailyOperatingIncome', 'totalOperatingIncome', 'dailyNetIncome', 'totalNetIncome',
-  'totalPremiumVolume', 'totalNotionalVolume', 'dailyPremiumVolume', 'dailyNotionalVolume',
+  'dailyVolume', 'shortOpenInterestAtEnd', 'longOpenInterestAtEnd', 'openInterestAtEnd', 'dailyBridgeVolume', 'dailyNormalizedVolume', 'dailyActiveLiquidity',
+  'totalFees', 'dailyFees', 'dailyUserFees', 'dailyRevenue', 'dailyProtocolRevenue', 'dailyHoldersRevenue', 'dailySupplySideRevenue', 'dailyBribesRevenue', 'dailyTokenTaxes',
+  'tokenIncentives', 'dailyTokenIncentives',
+  'dailyOtherIncome', 'dailyOperatingIncome', 'dailyNetIncome',, 'dailyPremiumVolume', 'dailyNotionalVolume',
+  'dailyActiveUsers', 'dailyNewUsers', 'dailyTransactionsCount', 'dailyGasUsed',
+  'dailyCollateralLiquidated', 'dailyLiquidationVolume',
+  'dailyOutgoingVolume', 'dailyIncomingVolume', 'dailyOutgoingTxCount', 'dailyIncomingTxCount',
 ])
 export const accumulativeKeySet = new Set([
   'totalVolume', 'totalBridgeVolume', 'tokenIncentives', 'totalPremiumVolume', 'totalNotionalVolume',

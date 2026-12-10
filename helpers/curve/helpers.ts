@@ -33,6 +33,7 @@ export interface ICurveDexConfig {
     }
   },
   blacklistedPools?: Array<string>;
+  blacklistedTokens?: Array<string>;
 }
 
 export interface IDexPool {
@@ -50,6 +51,8 @@ export interface ITokenExchangeEvent {
   tokens_sold: number;
   bought_id: number;
   tokens_bought: number;
+  // twocrypto/tricrypto only: exact fee charged, in the bought token
+  fee?: number;
 }
 
 export const CurveContractAbis: { [key: string]: any } = {
@@ -97,12 +100,15 @@ async function getVersionPools(options: FetchOptions, version: ContractVersion, 
   let allPoos: Array<string> = []
 
   for (const factory of factories) {
+    // keep permitFailure: factories deployed after the backfilled day legitimately revert.
+    // getAllPools catches the RPC-outage case instead.
     const pool_count = await options.api.call({
       target: factory,
       abi: CurveContractAbis[version].pool_count,
+      permitFailure: true,
     });
     const pool_list_calls = []
-    for (let i = 0; i < Number(pool_count); i++) {
+    for (let i = 0; i < Number(pool_count || 0); i++) {
       pool_list_calls.push({
         target: factory,
         params: [i],
@@ -117,17 +123,21 @@ async function getVersionPools(options: FetchOptions, version: ContractVersion, 
     allPoos = allPoos.concat(pool_list);
   }
 
-  return allPoos;
+  // one pool can be listed by two factories - querying it twice would double count
+  return Array.from(new Set(allPoos.map(formatAddress)));
 }
 
 export async function getAllPools(options: FetchOptions, config: ICurveDexConfig): Promise<{[key: string]: Array<string>}> {
   const blacklistedPools = config.blacklistedPools ? config.blacklistedPools.map((p: string) => formatAddress(p)) : [];
-  const customPools: {[key: string]: Array<string>} = config.customPools ? config.customPools : {}
+  // copy: the config object lives for the whole process, so appending factory pools to it re-adds them on every later call
+  const customPools: {[key: string]: Array<string>} = { ...(config.customPools ?? {}) }
 
   if (config.stable_factory) {
     customPools.stable_factory = customPools.stable_factory ? customPools.stable_factory : []
     customPools.stable_factory = customPools.stable_factory.concat(await getVersionPools(options, ContractVersion.stable_factory, config.stable_factory));
-    customPools.stable_factory = customPools.stable_factory.filter(p => !blacklistedPools.includes(p))
+    // metapools also listed in main emit the same TokenExchange event: read them once, under main
+    const mainPools = new Set((customPools.main ?? []).map(formatAddress))
+    customPools.stable_factory = customPools.stable_factory.filter(p => !blacklistedPools.includes(p) && !mainPools.has(formatAddress(p)))
   }
   if (config.factory_crypto) {
     customPools.factory_crypto = customPools.factory_crypto ? customPools.factory_crypto : []
@@ -153,6 +163,14 @@ export async function getAllPools(options: FetchOptions, config: ICurveDexConfig
     customPools.factory_stable_ng = customPools.factory_stable_ng ? customPools.factory_stable_ng : []
     customPools.factory_stable_ng = customPools.factory_stable_ng.concat(await getVersionPools(options, ContractVersion.factory_stable_ng, config.factory_stable_ng));
     customPools.factory_stable_ng = customPools.factory_stable_ng.filter(p => !blacklistedPools.includes(p))
+  }
+
+  // all factories failing at once means a broken RPC, not an empty chain - don't report $0
+  const declaresFactories = Boolean(config.stable_factory || config.factory_crypto || config.factory_crvusd
+    || config.factory_twocrypto || config.factory_tricrypto || config.factory_stable_ng)
+  const poolsFound = Object.values(customPools).reduce((total, pools) => total + pools.length, 0)
+  if (declaresFactories && poolsFound === 0) {
+    throw new Error(`curve: every factory returned no pools on ${options.chain} - treating this as zero volume would be wrong`)
   }
 
   return customPools;
@@ -201,6 +219,12 @@ export async function getPoolTokens(options: FetchOptions, poolAddresses: Array<
     calls: poolAddresses,
     permitFailure: true,
   })
+  // ng crypto pools have no admin_fee(), only an immutable ADMIN_FEE constant
+  const adminFeeConstResults = await options.api.multiCall({
+    abi: 'uint256:ADMIN_FEE',
+    calls: poolAddresses,
+    permitFailure: true,
+  })
 
   for (let i = 0; i < poolAddresses.length; i++) {
     // coins
@@ -227,12 +251,15 @@ export async function getPoolTokens(options: FetchOptions, poolAddresses: Array<
       }
     }
 
+    // exactly one of the two resolves, depending on pool type
+    const adminFee = adminFeeResults[i] ?? adminFeeConstResults[i]
+
     pools[poolAddresses[i]] = {
       pool: poolAddresses[i],
       tokens: tokens,
       underlyingTokens: underlyingTokens,
       feeRate: feeResults[i] ? Number(feeResults[i]) / FEE_DENOMINATOR : 0,
-      adminFeeRate: adminFeeResults[i] ? Number(adminFeeResults[i]) / FEE_DENOMINATOR : 0,
+      adminFeeRate: adminFee ? Number(adminFee) / FEE_DENOMINATOR : 0,
     }
   }
 

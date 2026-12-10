@@ -1,273 +1,338 @@
-import * as sdk from "@defillama/sdk";
+// Changes to this adapter's revenue methodology require further approval before merging:
+// a Trueo market depends on this data.
+
 import { CHAIN } from "../helpers/chains";
-import { DEFAULT_TOTAL_VOLUME_FIELD, getGraphDimensions2 } from "../helpers/getUniSubgraph";
-import { BaseAdapter, FetchOptions, IJSON, SimpleAdapter } from "../adapters/types";
-import { httpPost } from "../utils/fetchURL";
-import { filterPools, getUniV3LogAdapter } from "../helpers/uniswap";
+import { FetchOptions, FetchV2, SimpleAdapter } from "../adapters/types";
 import { addOneToken } from "../helpers/prices";
+import { queryDune } from "../helpers/dune";
+import { httpPost } from "../utils/fetchURL";
+import { DUNE_DEX_BLACKLIST_TABLE, getDexTokensBlacklisted } from "../helpers/lists";
+import { METRIC } from "../helpers/metrics";
+import {
+  defaultV3SwapEvent, getEstablishedTokens, getUniBurnRevenue, getUniV3LogAdapter, uniBurnBreakdownMethodology, uniBurnMethodology, washDayStart, WASH_DUST_USD,
+  WASH_MIN_TRADES, WASH_MIN_USD, WASH_TRADES_PER_EOA, WASH_USD_MIN_TRADES_PER_EOA, WASH_USD_PER_EOA,
+} from "../helpers/uniswap";
 
-const v3Endpoints = {
-  // [CHAIN.ETHEREUM]: sdk.graph.modifyEndpoint('5AXe97hGLfjgFAc6Xvg6uDpsD5hqpxrxcma9MoxG7j7h'),
-  // [CHAIN.OPTIMISM]: sdk.graph.modifyEndpoint('Jhu62RoQqrrWoxUUhWFkiMHDrqsTe7hTGb3NGiHPuf9'),
-  // [CHAIN.ARBITRUM]: "https://api.thegraph.com/subgraphs/id/QmZ5uwhnwsJXAQGYEF8qKPQ85iVhYAcVZcZAPfrF7ZNb9z",
-  [CHAIN.ARBITRUM]: sdk.graph.modifyEndpoint('3V7ZY6muhxaQL5qvntX1CFXJ32W7BxXZTGTwmpH5J4t3'),
-  // [CHAIN.POLYGON]: sdk.graph.modifyEndpoint('3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm'),
-  // [CHAIN.CELO]: sdk.graph.modifyEndpoint('ESdrTJ3twMwWVoQ1hUE2u7PugEHX3QkenudD6aXCkDQ4'),
-  // [CHAIN.BSC]: sdk.graph.modifyEndpoint('F85MNzUGYqgSHSHRGgeVMNsdnW1KtZSVgFULumXRZTw2'), // use oku
-  // [CHAIN.AVAX]: sdk.graph.modifyEndpoint('9EAxYE17Cc478uzFXRbM7PVnMUSsgb99XZiGxodbtpbk'),
-  [CHAIN.BASE]: sdk.graph.modifyEndpoint('HMuAwufqZ1YCRmzL2SfHTVkzZovC9VL2UAKhjvRqKiR1'),
-  // [CHAIN.ERA]: "https://api.thegraph.com/subgraphs/name/freakyfractal/uniswap-v3-zksync-era",
-  [CHAIN.UNICHAIN]: sdk.graph.modifyEndpoint('BCfy6Vw9No3weqVq9NhyGo4FkVCJep1ZN9RMJj5S32fX'),
-  [CHAIN.XLAYER]: sdk.graph.modifyEndpoint('2LM2nhSfVsKVNW1EF6AgJHMGBKU2zR9rZcE3zzkFkwW1'),
-};
+// Hybrid variant of old dexs/uniswap-v3.ts.
+// Each chain is described once in chainConfig { blockchain, start, fetch }:
+//  - fetchFromDune: pulls raw per-pool token amounts from Dune dex.trades and
+//    prices them with DefiLlama (stores token breakdown; DefiLlama's <$10k-TVL
+//    rule drops scam/unpriceable tokens, guarding against price manipulation).
+//  - fetchFromOku: long-tail chains Dune lacks, via the Oku API.
+// `blockchain` is the source's own chain slug (Dune name / Oku slug), so both
+// fetchers just read config.blockchain. The UNI burn (holders revenue) is split
+// across v2/v3/v4 in helpers/uniswap.ts.
 
-type TStartTime = {
-  [key: string]: number;
+// raw per-pool, per-token traded amount from dex.trades, for one or more Dune
+// blockchains. UNNEST explodes each swap's bought + sold legs into one row each,
+// so SUM per token gives that token's total traded amount; addOneToken later
+// counts one (priceable) side as volume. No token whitelist: DefiLlama pricing
+// (+ <$10k-TVL rule) drops unpriceable tokens, and fetchWashPools drops pools
+// whose flow is too concentrated to be organic. Swaps touching a token in the
+// shared Dune blacklist (DUNE_DEX_BLACKLIST_TABLE, per chain or 'any') are
+// dropped in-query, so scam quote tokens never reach pricing.
+function buildQuery(blockchains: string[], options: FetchOptions): string {
+  const inList = blockchains.map((b) => `'${b}'`).join(',');
+  return `
+    SELECT d.blockchain, d.project_contract_address AS pool, t.token, CAST(SUM(t.amount) AS VARCHAR) AS amount
+    FROM dex.trades d
+    CROSS JOIN UNNEST(
+      ARRAY[d.token_bought_address, d.token_sold_address],
+      ARRAY[d.token_bought_amount_raw, d.token_sold_amount_raw]
+    ) AS t (token, amount)
+    LEFT JOIN ${DUNE_DEX_BLACKLIST_TABLE} b0 ON b0.address = d.token_bought_address AND b0.chain IN ('any', d.blockchain)
+    LEFT JOIN ${DUNE_DEX_BLACKLIST_TABLE} b1 ON b1.address = d.token_sold_address AND b1.chain IN ('any', d.blockchain)
+    WHERE d.blockchain IN (${inList})
+      AND d.project = 'uniswap'
+      AND d.version = '3'
+      AND d.block_time >= from_unixtime(${options.startTimestamp})
+      AND d.block_time < from_unixtime(${options.endTimestamp})
+      AND b0.address IS NULL
+      AND b1.address IS NULL
+    GROUP BY d.blockchain, d.project_contract_address, t.token`;
 }
-const startTimeV3: TStartTime = {
-  [CHAIN.ETHEREUM]: 1620172800,
-  [CHAIN.OPTIMISM]: 1636675200,
-  [CHAIN.ARBITRUM]: 1630368000,
-  [CHAIN.POLYGON]: 1640044800,
-  [CHAIN.CELO]: 1657324800,
-  [CHAIN.BSC]: 1678665600,
-  [CHAIN.AVAX]: 1689033600,
-  [CHAIN.BASE]: 1691280000,
-  [CHAIN.ERA]: 1693440000,
-  [CHAIN.XLAYER]: 1767571200,
-}
 
-const v3Graphs = getGraphDimensions2({
-  graphUrls: v3Endpoints,
-  totalVolume: {
-    factory: "factories",
-    field: DEFAULT_TOTAL_VOLUME_FIELD,
-  },
-  feesPercent: {
-    type: "fees",
-    ProtocolRevenue: 0,
-    HoldersRevenue: 0,
-    UserFees: 100, // User fees are 100% of collected fees
-    SupplySideRevenue: 100, // 100% of fees are going to LPs
-    Revenue: 0 // Revenue is 100% of collected fees
+// Same wash test the v4 adapter runs (see there). v3 is barely exposed - 0.4% of
+// volume vs 19.1% - but it's one extra Dune query and stops the scam factories
+// migrating here once v4 is filtered. Measured over the whole UTC day.
+async function fetchWashPools(blockchains: string[], options: FetchOptions): Promise<Record<string, Set<string>>> {
+  const inList = blockchains.map((b) => `'${b}'`).join(',');
+  const dayStart = washDayStart(options);
+  // v3 pools are their own contracts, so project_contract_address is the pool
+  // and amount_usd is on the same rows - no join needed, unlike v4.
+  const fullQuery = `
+    SELECT blockchain, project_contract_address AS pool
+    FROM dex.trades
+    WHERE blockchain IN (${inList})
+      AND project = 'uniswap'
+      AND version = '3'
+      AND block_time >= from_unixtime(${dayStart})
+      AND block_time < from_unixtime(${dayStart + 86400})
+    GROUP BY blockchain, project_contract_address
+    HAVING ((
+      COUNT(*) >= ${WASH_MIN_TRADES}
+      AND COUNT(*) / CAST(COUNT(DISTINCT tx_from) AS DOUBLE) >= ${WASH_TRADES_PER_EOA}
+    ) OR (
+      COALESCE(SUM(amount_usd), 0) >= ${WASH_MIN_USD}
+      AND COALESCE(SUM(amount_usd), 0) / CAST(COUNT(DISTINCT tx_from) AS DOUBLE) >= ${WASH_USD_PER_EOA}
+      AND COUNT(*) / CAST(COUNT(DISTINCT tx_from) AS DOUBLE) >= ${WASH_USD_MIN_TRADES_PER_EOA}
+    ))
+    -- priced-but-dust pools are noise either way; NULL usd (unpriceable) stays flagged
+    AND NOT (SUM(amount_usd) IS NOT NULL AND SUM(amount_usd) < ${WASH_DUST_USD})`;
+
+  // extraUIDKey keeps DUNE_BULK_MODE from UNION ALLing this 2-column query with
+  // the 4-column volume query of the same module - the shapes don't match
+  const rows: any[] = await queryDune('3996608', { fullQuery }, options, { extraUIDKey: 'wash' });
+  const washPools: Record<string, Set<string>> = {};
+  for (const row of rows) {
+    if (!row.blockchain || !row.pool) continue;
+    (washPools[row.blockchain] ??= new Set()).add(String(row.pool).toLowerCase());
   }
-});
-
-const uniLogAdapterConfig = {
-  userFeesRatio: 1,
-  revenueRatio: 0,
-  protocolRevenueRatio: 0,
-  holdersRevenueRatio: 0,
+  return washPools;
 }
 
-interface IOkuResponse {
-  volume: number;
-  fees: number;
+// queryDune fetches at most this many rows; a combined query at/over the cap is
+// probably truncated, so we bail and let each chain query its own slice.
+const DUNE_ROW_LIMIT = 32000;
+
+// Pull every Dune chain in one query so a run makes a single Dune call instead
+// of ~24. Result is grouped per chain and handed to each fetch via
+// options.preFetchedResults. Returns null (→ per-chain fallback) if truncated.
+const prefetch: any = async (options: FetchOptions) => {
+  const blockchains = Object.values(chainConfig)
+    .filter((c) => c.fetch === fetchFromDune)
+    .map((c) => c.blockchain);
+  const [rows, washPools] = await Promise.all([
+    queryDune('3996608', { fullQuery: buildQuery(blockchains, options) }, options) as Promise<any[]>,
+    fetchWashPools(blockchains, options),
+  ]);
+  if (rows.length >= DUNE_ROW_LIMIT) {
+    console.error(`uniswap-v3: prefetch returned ${rows.length} rows (>= ${DUNE_ROW_LIMIT} cap), falling back to per-chain queries`);
+    // null byChain sends each chain to its own query; the wash list still applies
+    return { byChain: null, washPools };
+  }
+  const byChain: Record<string, any[]> = {};
+  for (const r of rows) {
+    if (!r.blockchain) continue;
+    (byChain[r.blockchain] ??= []).push(r);
+  }
+  return { byChain, washPools };
 }
-const fetchFromOku = async (options: FetchOptions) => {
-  try {
-    const url = `https://omni.icarus.tools/${mappingChain(options.chain)}/cush/analyticsProtocolHistoric`;
-    const body = {
-      "params": [
-        options.startTimestamp * 1000, //start
-        options.endTimestamp * 1000, //end
-        3600000 //interval
-      ]
+
+async function fetchFromDune(options: FetchOptions) {
+  const dailyVolume = options.createBalances();
+  const dailyFees = options.createBalances();
+
+  const { blockchain } = chainConfig[options.chain];
+  // use the prefetched all-chains result when present, else query just this chain
+  const byChain = options.preFetchedResults?.byChain;
+  const rows: any[] = byChain
+    ? (byChain[blockchain] ?? [])
+    : await queryDune('3996608', { fullQuery: buildQuery([blockchain], options) }, options);
+
+  // group by pool -> its (up to 2) tokens and their summed raw amounts
+  const byPool: Record<string, { tokens: string[]; amounts: string[] }> = {};
+  for (const r of rows) {
+    if (!r.pool || !r.token || !r.amount) continue;
+    const p = (byPool[r.pool] ??= { tokens: [], amounts: [] });
+    p.tokens.push(r.token);
+    p.amounts.push(r.amount);
+  }
+
+  // drop wash pools, except ones where both sides are established (core asset
+  // or CoinGecko-listed) - see getEstablishedTokens. Done after grouping
+  // because it needs both sides; one batched price lookup for all flagged pools.
+  const washPools: Set<string> = options.preFetchedResults?.washPools?.[blockchain] ?? new Set();
+  const flagged = Object.keys(byPool).filter((pool) => washPools.has(pool.toLowerCase()));
+  if (flagged.length) {
+    const established = await getEstablishedTokens(options.chain, flagged.flatMap((pool) => byPool[pool].tokens));
+    for (const pool of flagged) {
+      const { tokens } = byPool[pool];
+      if (tokens.length >= 2 && tokens.every((t) => established.has(t.toLowerCase()))) continue;
+      delete byPool[pool];
     }
-    const response: IOkuResponse[] = (await httpPost(url, body)).result
-    const dailyVolume = response.reduce((acc, item) => acc + item.volume, 0);
-    const dailyFees = response.reduce((acc, item) => acc + item.fees, 0);
-    return {
-      dailyVolume,
-      dailyFees,
-      dailyUserFees: dailyFees,
-      dailySupplySideRevenue: dailyFees,
-      dailyRevenue: 0,
-      dailyProtocolRevenue: 0,
-      dailyHoldersRevenue: 0,
-    }
-  } catch (e) {
-    console.error(options.chain, e)
-    return {}
+  }
+
+  const pools = Object.keys(byPool);
+
+  // permitFailure doesn't cover a fully-dead-RPC chunk (sdk multiCall throws on it),
+  // so guard: without fee tiers we keep volume and report 0 fees for this chain.
+  let poolFees: any[] = await options.api.multiCall({ abi: 'uint256:fee', calls: pools, permitFailure: true });
+
+  pools.forEach((pool, i) => {
+    const { tokens, amounts } = byPool[pool];
+    const token0 = tokens[0];
+    const token1 = tokens[1] ?? tokens[0];
+    const amount0 = amounts[0];
+    const amount1 = amounts[1] ?? '0';
+    // one priceable side = swap volume (mirrors the on-chain adapter)
+    addOneToken({ chain: options.chain, balances: dailyVolume, token0, token1, amount0, amount1 });
+    const fee = poolFees[i] ? Number(poolFees[i]) / 1e6 : 0;
+    if (fee) addOneToken({ chain: options.chain, balances: dailyFees, token0, token1, amount0: Number(amount0) * fee, amount1: Number(amount1) * fee, label: METRIC.SWAP_FEES });
+  });
+
+  return {
+    dailyVolume,
+    dailyFees,
+    dailyUserFees: dailyFees,
+    ...(await getUniBurnRevenue(options, 'v3', dailyFees)),
   }
 }
-const mappingChain = (chain: string) => {
-  if (chain === CHAIN.ERA) return "zksync"
-  if (chain === CHAIN.ROOTSTOCK) return "rootstock"
-  if (chain === CHAIN.POLYGON_ZKEVM) return "polygon-zkevm"
-  if (chain === CHAIN.XDAI) return "gnosis"
-  if (chain === CHAIN.LIGHTLINK_PHOENIX) return "lightlink"
-  if (chain === CHAIN.SONIC) return "sonic"
-  if (chain === CHAIN.ETHERLINK) return "etherlink"
-  if (chain === CHAIN.NIBIRU) return "nibiru"
-  if (chain === CHAIN.MONAD) return "monad"
-  return chain
+
+interface IOkuResponse { volume: number; fees: number; }
+
+async function fetchFromOku(options: FetchOptions) {
+  const { blockchain } = chainConfig[options.chain];
+  const url = `https://omni.icarus.tools/${blockchain}/cush/analyticsProtocolHistoric`;
+  const body = { params: [options.startTimestamp * 1000, options.endTimestamp * 1000, 3600000] };
+  const response: IOkuResponse[] | undefined = (await httpPost(url, body))?.result;
+  if (!Array.isArray(response)) throw new Error(`uniswap-v3: Oku returned no data for ${options.chain}`);
+
+  const dailyVolume = response.reduce((acc, item) => acc + item.volume, 0);
+  const fees = response.reduce((acc, item) => acc + item.fees, 0);
+  const dailyFees = options.createBalances();
+  dailyFees.addUSDValue(fees, METRIC.SWAP_FEES);
+  return {
+    dailyVolume,
+    dailyFees,
+    dailyUserFees: dailyFees,
+    ...(await getUniBurnRevenue(options, 'v3', dailyFees)),
+  }
+}
+
+const factoryConfig: Record<string, string> ={
+  [CHAIN.OG]: "0xcb2436774C3e191c85056d248EF4260ce5f27A9D",
+  // dex.trades has all but stopped carrying uni-v3 rows for these two, so they read the pools directly
+  [CHAIN.SCROLL]: "0x70C62C8b8e801124A4Aa81ce07b637A3e83cb919",
+  [CHAIN.BLAST]: "0x792edAdE80af5fC680d96a2eD80A44247D2Cf6Fd",
+  [CHAIN.ARC]: "0xf0db7b58379503491d857db50ac9ece64c653918",
+  // https://gov.uniswap.org/t/official-uniswap-v3-deployments-list/24323/9
+  [CHAIN.ETHERLINK]: "0xcb2436774C3e191c85056d248EF4260ce5f27A9D",
+  [CHAIN.ELYSIUM]: "0x1707327F626496A7b5b3872e7E4d2879Df7d7a9f",
+  // https://gov.uniswap.org/t/official-uniswap-v3-deployments-list/24323/3
+  [CHAIN.BOBA]: "0xFFCd7Aed9C627E82A765c3247d562239507f6f1B",
+  [CHAIN.FILECOIN]: "0xB4C47eD546Fc31E26470a186eC2C5F19eF09BA41",
+  // owner() is the UniswapWormholeMessageReceiver from https://gov.uniswap.org/t/rfc-deploy-uniswap-v3-on-xdc-network/25489
+  [CHAIN.XDC]: "0xcb2436774C3e191c85056d248EF4260ce5f27A9D",
+}
+
+async function getPoolsFromSwapLogs(options: FetchOptions, factory: string): Promise<string[]> {
+  const swapLogs = await options.getLogs({ noTarget: true, eventAbi: defaultV3SwapEvent, onlyArgs: false })
+  const emitters = [...new Set<string>(swapLogs.map((log: any) => log.address.toLowerCase()))]
+  const [token0s, token1s, fees] = await Promise.all(
+    ['address:token0', 'address:token1', 'function fee() view returns (uint24)'].map(abi => options.api.multiCall({ abi, calls: emitters, permitFailure: true }))
+  )
+  const candidates = emitters
+    .map((pool, i) => ({ pool, params: [token0s[i], token1s[i], fees[i]] }))
+    .filter(({ params }) => params.every(param => param != null))
+  const registered = await options.api.multiCall({ target: factory, abi: 'function getPool(address,address,uint24) view returns (address)', calls: candidates.map(({ params }) => ({ params })) })
+  return candidates.filter(({ pool }, i) => registered[i]?.toLowerCase() === pool).map(({ pool }) => pool)
+}
+
+async function fetchFromLogs(options: FetchOptions) {
+  const factory = factoryConfig[options.chain];
+  if (!factory) {
+    throw new Error(`uniswap-v3: factory not found for chain ${options.chain}`);
+  }
+
+  const { dailyVolume, dailyFees } = await getUniV3LogAdapter({
+    ...(chainConfig[options.chain]?.poolsFromSwapLogs ? { pools: await getPoolsFromSwapLogs(options, factory) } : { factory }),
+    userFeesRatio: 1,
+    revenueRatio: 0,
+    protocolRevenueRatio: 0,
+    // same shared scam/fake-token list the Dune path applies in-query
+    blacklistTokens: await getDexTokensBlacklisted(options),
+  })(options);
+
+  return {
+    dailyVolume,
+    dailyFees,
+    dailyUserFees: dailyFees,
+    ...(await getUniBurnRevenue(options, 'v3', dailyFees)),
+  };
+}
+
+// One entry per chain. blockchain = the source's own slug (Dune dex.trades name
+// or Oku slug). start = first uni-v3 data on that source:
+//  - Dune rows: MIN(block_time) in dex.trades
+//  - Oku rows:  first month with volume in analyticsProtocolHistoric
+const chainConfig: Record<string, { blockchain: string; start: string; fetch: FetchV2; poolsFromSwapLogs?: boolean }> = {
+  // Dune dex.trades
+  [CHAIN.ETHEREUM]: { blockchain: 'ethereum', start: '2021-05-04', fetch: fetchFromDune },
+  [CHAIN.ARBITRUM]: { blockchain: 'arbitrum', start: '2021-06-01', fetch: fetchFromDune },
+  [CHAIN.OPTIMISM]: { blockchain: 'optimism', start: '2021-11-11', fetch: fetchFromDune },
+  [CHAIN.POLYGON]: { blockchain: 'polygon', start: '2021-12-20', fetch: fetchFromDune },
+  [CHAIN.CELO]: { blockchain: 'celo', start: '2023-01-20', fetch: fetchFromDune },
+  [CHAIN.BSC]: { blockchain: 'bnb', start: '2023-02-16', fetch: fetchFromDune },
+  [CHAIN.AVAX]: { blockchain: 'avalanche_c', start: '2023-06-21', fetch: fetchFromDune },
+  [CHAIN.BASE]: { blockchain: 'base', start: '2023-07-31', fetch: fetchFromDune },
+  [CHAIN.ERA]: { blockchain: 'zksync', start: '2023-08-31', fetch: fetchFromDune },
+  [CHAIN.SCROLL]: { blockchain: 'scroll', start: '2023-10-14', fetch: fetchFromLogs },
+  [CHAIN.LINEA]: { blockchain: 'linea', start: '2023-11-11', fetch: fetchFromDune },
+  [CHAIN.XDAI]: { blockchain: 'gnosis', start: '2023-11-28', fetch: fetchFromDune },
+  [CHAIN.BLAST]: { blockchain: 'blast', start: '2024-03-05', fetch: fetchFromLogs },
+  [CHAIN.ZORA]: { blockchain: 'zora', start: '2024-03-26', fetch: fetchFromDune },
+  [CHAIN.MANTLE]: { blockchain: 'mantle', start: '2024-05-16', fetch: fetchFromDune },
+  [CHAIN.WC]: { blockchain: 'worldchain', start: '2024-08-28', fetch: fetchFromDune },
+  [CHAIN.INK]: { blockchain: 'ink', start: '2024-12-20', fetch: fetchFromDune },
+  [CHAIN.SONIC]: { blockchain: 'sonic', start: '2024-12-27', fetch: fetchFromDune },
+  [CHAIN.UNICHAIN]: { blockchain: 'unichain', start: '2025-01-24', fetch: fetchFromDune },
+  [CHAIN.PLASMA]: { blockchain: 'plasma', start: '2025-09-12', fetch: fetchFromDune },
+  [CHAIN.MONAD]: { blockchain: 'monad', start: '2025-11-07', fetch: fetchFromDune },
+  [CHAIN.XLAYER]: { blockchain: 'xlayer', start: '2026-01-05', fetch: fetchFromDune },
+  [CHAIN.TEMPO]: { blockchain: 'tempo', start: '2026-03-23', fetch: fetchFromDune },
+  [CHAIN.ROBINHOOD]: { blockchain: 'robinhood', start: '2026-05-22', fetch: fetchFromDune },
+
+  // Oku API (chains Dune has no uni-v3 data for)
+  [CHAIN.ROOTSTOCK]: { blockchain: 'rootstock', start: '2023-11-19', fetch: fetchFromOku },
+  [CHAIN.SEI]: { blockchain: 'sei', start: '2024-05-17', fetch: fetchFromOku },
+  [CHAIN.BOB]: { blockchain: 'bob', start: '2024-08-15', fetch: fetchFromOku },
+  [CHAIN.GOAT]: { blockchain: 'goat', start: '2025-02-11', fetch: fetchFromOku },
+  [CHAIN.HEMI]: { blockchain: 'hemi', start: '2025-02-11', fetch: fetchFromOku },
+  [CHAIN.SAGA]: { blockchain: 'saga', start: '2025-02-11', fetch: fetchFromOku },
+  [CHAIN.NIBIRU]: { blockchain: 'nibiru', start: '2025-05-12', fetch: fetchFromOku },
+  [CHAIN.REDBELLY]: { blockchain: 'redbelly', start: '2025-02-19', fetch: fetchFromOku },
+
+  // On-chain logs (no Dune dex.trades or Oku API coverage)
+  [CHAIN.OG]: { blockchain: '0g', start: '2025-09-24', fetch: fetchFromLogs },
+  // Oku stopped returning etherlink after 2026-09-22 while the pools kept trading, so the whole range reads the pools
+  [CHAIN.ETHERLINK]: { blockchain: 'etherlink', start: '2025-05-12', fetch: fetchFromLogs },
+  [CHAIN.ARC]: { blockchain: 'arc', start: '2026-05-28', fetch: fetchFromLogs },
+  [CHAIN.ELYSIUM]: { blockchain: 'elysium', start: '2026-11-03', fetch: fetchFromLogs },
+  // Oku's Cloudflare refuses most automated requests from 2026-10-21, so the whole range reads the pools
+  [CHAIN.BOBA]: { blockchain: 'boba', start: '2023-07-22', fetch: fetchFromLogs },
+  [CHAIN.FILECOIN]: { blockchain: 'filecoin', start: '2024-02-17', fetch: fetchFromLogs, poolsFromSwapLogs: true }, // no PoolCreated cache for its factory
+  [CHAIN.XDC]: { blockchain: 'xdc', start: '2025-04-12', fetch: fetchFromLogs },
 }
 
 const methodology = {
+  Volume: "Swap volume, excluding wash trading: pools whose daily trades come from too few distinct addresses to be organic, unless every pool token is a core asset or CoinGecko-listed.",
   Fees: "Swap fees from paid by users.",
   UserFees: "User pays fees on each swap.",
-  Revenue: 'From 28 Dec 2025, a portion of fees a collected to buy back and burn UNI.',
   ProtocolRevenue: 'Protocol make no revenue.',
-  SupplySideRevenue: 'All fees are distributed to LPs.',
-  HoldersRevenue: 'From 28 Dec 2025, a portion of fees a collected to buy back and burn UNI.',
+  ...uniBurnMethodology('v3'),
+}
+
+const breakdownMethodology = {
+  Fees: {
+    [METRIC.SWAP_FEES]: 'Swap fees paid by users.',
+  },
+  UserFees: {
+    [METRIC.SWAP_FEES]: 'Swap fees paid by users.',
+  },
+  ...uniBurnBreakdownMethodology('v3'),
 }
 
 const adapter: SimpleAdapter = {
-  version: 1,
+  note: "Changes to this adapter's revenue methodology require further approval before merging: a Trueo market depends on this data.",
+  version: 2,
+  pullHourly: true,
   methodology,
-  adapter: Object.keys(v3Endpoints).reduce((acc, chain) => {
-    acc[chain] = {
-      fetch: async (_t: any, _tb: any, options: FetchOptions) => v3Graphs(options),
-      start: startTimeV3[chain],
-    }
-    return acc
-  }, {} as BaseAdapter)
-};
-
-(adapter.adapter as BaseAdapter)[CHAIN.AVAX] = {
-  fetch: async (_t: any, _tb: any, options: FetchOptions) => {
-    const adapter = getUniV3LogAdapter({ factory: "0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD", ...uniLogAdapterConfig })
-    const response = await adapter(options)
-    return response;
-  },
-};
-
-(adapter.adapter as BaseAdapter)[CHAIN.WC] = {
-  fetch: async (_t: any, _tb: any, options: FetchOptions) => {
-    const adapter = getUniV3LogAdapter({ factory: "0x7a5028BDa40e7B173C278C5342087826455ea25a", ...uniLogAdapterConfig })
-    const response = await adapter(options)
-    return response;
-  },
-};
-
-(adapter.adapter as BaseAdapter)[CHAIN.PLASMA] = {
-  fetch: async (_t: any, _tb: any, options: FetchOptions) => {
-    const adapter = getUniV3LogAdapter({ factory: "0xcb2436774C3e191c85056d248EF4260ce5f27A9D", ...uniLogAdapterConfig })
-    const response = await adapter(options)
-    return response;
-  },
-};
-
-(adapter.adapter as BaseAdapter)[CHAIN.BLAST] = {
-  fetch: async (_t: any, _tb: any, options: FetchOptions) => {
-    const adapter = getUniV3LogAdapter({ factory: "0x792edAdE80af5fC680d96a2eD80A44247D2Cf6Fd", ...uniLogAdapterConfig })
-    const response = await adapter(options)
-    return response;
-  },
-};
-
-// (adapter.adapter as BaseAdapter)[CHAIN.NIBIRU] = {
-//   fetch: async (_t: any, _tb: any, options: FetchOptions) => {
-//     const adapter = getUniV3LogAdapter({ factory: "0x346239972d1fa486FC4a521031BC81bFB7D6e8a4", ...uniLogAdapterConfig })
-//     const response = await adapter(options)
-//     return response;
-//   },
-// };
-
-const okuChains = [
-  CHAIN.ETHEREUM,
-  CHAIN.OPTIMISM,
-  CHAIN.POLYGON,
-  CHAIN.ERA,
-  CHAIN.SEI,
-  CHAIN.UNICHAIN,
-  CHAIN.TAIKO,
-  CHAIN.SCROLL,
-  CHAIN.ROOTSTOCK,
-  CHAIN.FILECOIN,
-  CHAIN.BOBA,
-  CHAIN.MANTLE,
-  CHAIN.LINEA,
-  CHAIN.XDAI,
-  CHAIN.BOB,
-  CHAIN.CORN,
-  CHAIN.GOAT,
-  CHAIN.BSC,
-  CHAIN.HEMI,
-  CHAIN.XDC,
-  CHAIN.LIGHTLINK_PHOENIX,
-  CHAIN.TELOS,
-  CHAIN.CELO,
-  CHAIN.NIBIRU,
-  CHAIN.MONAD,
-  CHAIN.SONIC,
-  CHAIN.ETHERLINK,
-  CHAIN.SAGA,
-  CHAIN.LENS,
-
-  // CHAIN.BLAST,
-  // CHAIN.LISK,
-  // CHAIN.MOONBEAM,
-  // CHAIN.POLYGON_ZKEVM,
-  // CHAIN.MANTA,
-]
-
-
-
-okuChains.forEach(chain => {
-  (adapter.adapter as BaseAdapter)[chain] = {
-    fetch: async (_t: any, _tb: any, options: FetchOptions) => fetchFromOku(options),
-  }
-});
-
-
-const poolCreatedEvent = 'event PoolCreated(address indexed token0, address indexed token1, uint24 indexed fee, int24 tickSpacing, address pool)';
-const poolSwapEvent = 'event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)';
-(adapter.adapter as BaseAdapter)[CHAIN.ETHEREUM] = {
-  fetch: async (_t: any, _tb: any, options: FetchOptions) => {
-    function getRevenueShare(fee: number): number {
-      // https://docs.uniswap.org/contracts/protocol-fee/fee-setting-rational
-      if (fee === 0.0001) return 0.000025;
-      if (fee === 0.0005) return 0.0000125;
-      if (fee === 0.003) return 0.0005;
-      if (fee === 0.01) return 0.001666;
-      return 0;
-    }
-    
-    const poolCreatedLogs = await options.getLogs({
-      target: '0x1F98431c8aD98523631AE4a59f267346ea31F984',
-      eventAbi: poolCreatedEvent,
-      fromBlock: 12369621,
-      cacheInCloud: true,
-    })
-
-    const pairObject: IJSON<string[]> = {}
-    const fees: any = {}
-    const revenueShares: any = {}
-  
-    poolCreatedLogs.forEach((log: any) => {
-      pairObject[log.pool] = [log.token0, log.token1]
-      fees[log.pool] = (log.fee?.toString() || 0) / 1e6
-      revenueShares[log.pool] = getRevenueShare(Number(log.fee?.toString() || 0) / 1e6)
-    })
-    
-    const filteredPairs = await filterPools({ api: options.api, pairs: pairObject, createBalances: options.createBalances })
-    
-    const dailyVolume = options.createBalances()
-    const dailyFees = options.createBalances()
-    const dailyRevenue = options.createBalances()
-    const dailySupplySideRevenue = options.createBalances()
-  
-    if (!Object.keys(filteredPairs).length) return { dailyVolume, dailyFees }
-  
-    const allLogs = await options.getLogs({ targets: Object.keys(filteredPairs), eventAbi: poolSwapEvent, flatten: false })
-    allLogs.map((logs: any, index) => {
-      if (!logs.length) return;
-      const pair = Object.keys(filteredPairs)[index]
-      const [token0, token1] = pairObject[pair]
-      const fee = fees[pair]
-      const revenueRatio = revenueShares[pair]
-      logs.forEach((log: any) => {
-        addOneToken({ chain: options.chain, balances: dailyVolume, token0, token1, amount0: log.amount0, amount1: log.amount1 })
-        addOneToken({ chain: options.chain, balances: dailyFees, token0, token1, amount0: log.amount0.toString() * fee, amount1: log.amount1.toString() * fee })
-        addOneToken({ chain: options.chain, balances: dailyRevenue, token0, token1, amount0: log.amount0.toString() * revenueRatio, amount1: log.amount1.toString() * revenueRatio })
-        addOneToken({ chain: options.chain, balances: dailySupplySideRevenue, token0, token1, amount0: log.amount0.toString() * (fee - revenueRatio), amount1: log.amount1.toString() * (fee - revenueRatio) })
-      })
-    })
-  
-    return { dailyVolume, dailyFees, dailyUserFees: dailyFees, dailyRevenue, dailySupplySideRevenue, dailyProtocolRevenue: 0, dailyHoldersRevenue: dailyRevenue, }
-  },
-};
+  breakdownMethodology,
+  adapter: chainConfig,
+  prefetch,
+  // burns land in lumps (2,000-4,000 UNI per release), so the burn share of an hourly window can exceed its swap fees and push supply side negative
+  allowNegativeValue: true,
+}
 
 export default adapter;

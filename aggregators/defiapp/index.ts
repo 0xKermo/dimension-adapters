@@ -20,6 +20,10 @@ const defiAppChainIdMap: Record<string, any> = {
     id: "1151111081099710",
     start: "2025-02-13",
   },
+  [CHAIN.BASE]: {
+    id: "8453",
+    start: "2025-02-13",
+  },
 };
 
 const tsToISO = (ts: number) => new Date(ts * 1e3).toISOString()
@@ -43,6 +47,7 @@ const fetch = async (options: FetchOptions) => {
 
 const adapter: SimpleAdapter = {
   version: 2,
+  pullHourly: false, // passes the window, needs DEFIAPP_API_KEY to verify hourly
   adapter: Object.fromEntries(
     Object.entries(defiAppChainIdMap).map(([chain, config]) => [
       chain,

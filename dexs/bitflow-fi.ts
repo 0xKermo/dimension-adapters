@@ -1,29 +1,39 @@
 import fetchURL from "../utils/fetchURL";
-import { FetchResult, SimpleAdapter } from "../adapters/types";
+import { FetchOptions, SimpleAdapter } from "../adapters/types";
 import { CHAIN } from "../helpers/chains";
-import { getUniqStartOfTodayTimestamp } from "../helpers/getUniSubgraphVolume";
 
-const URL = "https://app.bitflow.finance/api/pool-volume";
+const volumeURL =
+  "https://bff.bitflowapis.finance/api/app/v2/analytics/volume/daily";
 
-const fetch = async (): Promise<FetchResult> => {
-  const dayTimestamp = getUniqStartOfTodayTimestamp();
-  const { data }: any = await fetchURL(URL);
-  let dailyVolume = 0
-  for (const [_, pool] of Object.entries(data)) {
-    dailyVolume += Number((pool as any).totalOutAmountUsd)
-  }
-  return {
-    dailyVolume,
-    timestamp: dayTimestamp,
-  };
+interface DailyVolumeResponse {
+  days: { date: string; volumeUsd: number }[];
+}
+
+const fetch = async ({ startOfDay }: FetchOptions) => {
+  const date = new Date(startOfDay * 1000).toISOString().slice(0, 10);
+  const body: DailyVolumeResponse = await fetchURL(
+    `${volumeURL}?timestamp=${startOfDay}`,
+  );
+  // Missing history must remain missing until the source has been backfilled.
+  if (!Array.isArray(body?.days) || body.days.length !== 1)
+    throw new Error(`bitflow: missing or ambiguous daily volume for ${date}`);
+
+  const row = body.days[0];
+  if (row?.date !== date || !Number.isFinite(row.volumeUsd) || row.volumeUsd < 0)
+    throw new Error(`bitflow: invalid daily volume for ${date}`);
+
+  return { dailyVolume: row.volumeUsd };
 };
 
 const adapter: SimpleAdapter = {
-  adapter: {
-    [CHAIN.STACKS]: {
-      fetch,
-      runAtCurrTime: true
-    },
+  // The Bitflow v2 API returns UTC daily aggregates, not hourly windows.
+  version: 1,
+  fetch,
+  chains: [CHAIN.STACKS],
+  runAtCurrTime: false,
+  methodology: {
+    Volume:
+      "USD volume of swaps in Bitflow pools for each UTC calendar day, excluding liquidity additions and withdrawals.",
   },
 };
 

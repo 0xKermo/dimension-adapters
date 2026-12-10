@@ -1,85 +1,77 @@
-import { Dependencies, FetchOptions, SimpleAdapter } from "../../adapters/types";
+import ADDRESSES from '../../helpers/coreAssets.json'
+import { FetchOptions, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
-import { queryDuneSql } from '../../helpers/dune';
 
-const feeReceiverMultisig = [
-  "0x48735904455eDa3aa9a0c9e43EE9999c795E30b9",
-  "0x55d571b7475F4382C2a15D24A7C864cA679407c4",
-  "0x60Be34554F193f4f6862b0E12DC16BA30163D6d0",
-  "0x31120f443365efa63330d2D962f537aE28f0d672",
-  "0xf89b36B36A634745eEFbbF17d5F777A494F8B6F7",
-  "0xC1865A53609eaEC415b530632F43F4297392b224",
-  "0xAaC9B5c6bC7D8bE29A4021138f8A0b29e557Ff90",
-  "0xbB389e252bDf9d55332D217d9FE06bED43b23c2f",
-  "0xC1D73ed52f810dB8A2C1a5785C5b743F1996DbB4",
-  "0x15Eb4Cbc2C53bf6CDBE49711E8b2E97D2712439a",
-  "0xB5afC2F8836682AFD5A711Ad555e7FD55ec38a20",
-  "0x060aeca503f7383Fe8FBA8c9659ee0b8bf637077",
-  "0x0232fCa3F2E8bb567e851151c396cEB3D0D47c11",
-  "0x821cfB3921Bae561fbF9527fdc5A4285468740AA",
-  "0xb10c5381fC00Bc8296016EC21B7E29a852414c48"
-] // source: https://dune.com/queries/4068894/6851717
+// Trades emit on TokenManager V1 (BNB quote) and TokenManager2 (BNB or ERC-20 quote), regardless of router.
+const WBNB = ADDRESSES.bsc.WBNB
+const TOKEN_MANAGER_V1 = '0xec4549cadce5da21df6e6422d448034b5233bfbc'
+const TOKEN_MANAGER_V2 = '0x5c952063c7fc8610ffdb798152d69f0b9550762b'
+const TOKEN_INFOS = 'function _tokenInfos(address) view returns (address base, address quote, uint256 template, uint256 totalSupply, uint256 maxOffers, uint256 maxRaising, uint256 launchTime, uint256 offers, uint256 funds, uint256 lastPrice, uint256 K, uint256 T, uint256 status)'
 
-const fromAddresses = [
-  "0xEC4549caDcE5DA21Df6E6422d448034B5233bFbC",
-  "0x5c952063c7fc8610FFDB798152D69F0B9550762b"
+// Event layouts checked against live logs: no indexed params, topic0 0x00fe0e12../0x80d4e495.. on V1 and 0x7db52723../0x0a5575b3.. on V2.
+const V1_TRADE_EVENTS = [
+  'event TokenPurchase(address token, address account, uint256 tokenAmount, uint256 etherAmount, uint256 fee)',
+  'event TokenSale(address token, address account, uint256 tokenAmount, uint256 etherAmount, uint256 fee)',
+]
+const V2_TRADE_EVENTS = [
+  'event TokenPurchase(address token, address account, uint256 price, uint256 amount, uint256 cost, uint256 fee, uint256 offers, uint256 funds)',
+  'event TokenSale(address token, address account, uint256 price, uint256 amount, uint256 cost, uint256 fee, uint256 offers, uint256 funds)',
 ]
 
-const fetch = async (_a:any, _b:any, options: FetchOptions) => {
-  const query = `
-    SELECT
-      COALESCE(SUM(p.price * (CAST(bytearray_to_uint256(bytearray_substring(l.data, 1, 32)) AS DOUBLE) / 1e18)), 0) AS daily_fees_usd
-    FROM bnb.logs l
-    LEFT JOIN prices.usd p ON 
-      p.blockchain = 'bnb'
-      AND p.contract_address = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c
-      AND p.minute = date_trunc('minute', l.block_time)
-    WHERE l.topic0 = 0x3d0ce9bfc3ed7d6862dbb28b2dea94561fe714a1b4d019aa8af39730d1ad7c3d
-    AND l.contract_address IN (
-      0x48735904455eDa3aa9a0c9e43EE9999c795E30b9,
-      0x55d571b7475F4382C2a15D24A7C864cA679407c4,
-      0x60Be34554F193f4f6862b0E12DC16BA30163D6d0,
-      0x31120f443365efa63330d2D962f537aE28f0d672,
-      0xf89b36B36A634745eEFbbF17d5F777A494F8B6F7,
-      0xC1865A53609eaEC415b530632F43F4297392b224,
-      0xAaC9B5c6bC7D8bE29A4021138f8A0b29e557Ff90,
-      0xbB389e252bDf9d55332D217d9FE06bED43b23c2f,
-      0xC1D73ed52f810dB8A2C1a5785C5b743F1996DbB4,
-      0x15Eb4Cbc2C53bf6CDBE49711E8b2E97D2712439a,
-      0xB5afC2F8836682AFD5A711Ad555e7FD55ec38a20,
-      0x060aeca503f7383Fe8FBA8c9659ee0b8bf637077,
-      0x0232fCa3F2E8bb567e851151c396cEB3D0D47c11,
-      0x821cfB3921Bae561fbF9527fdc5A4285468740AA,
-      0xb10c5381fC00Bc8296016EC21B7E29a852414c48
-    )
-    AND l.topic1 IN (
-      0x000000000000000000000000EC4549caDcE5DA21Df6E6422d448034B5233bFbC,
-      0x0000000000000000000000005c952063c7fc8610FFDB798152D69F0B9550762b
-    )
-    AND l.block_time >= from_unixtime(${options.startTimestamp})
-    AND l.block_time < from_unixtime(${options.endTimestamp})
-  `
+// OpenFour (the launch engine introduced by Four.Meme), https://github.com/four-meme-community/openfour-docs: every curve
+// trade emits TradeExecuted on Core with the quote asset. Volume is what the trader put in: traderQuoteAmount on buys
+// (curve amount plus fees), curveQuoteAmount on sells (before fees), per the guide's §10.2 amount relationships.
+// Sample tx 0x2c906e792ae2c6ad84efbfe23212d8a5fb335a20720ac95a96ace695172ba6d3: curve trade of 150.625 BNC4.
+// TapeFour (presetId 1778027615734) curve trades are NAND NFT fundraising, which the OpenFour integration guide says to
+// keep out of ERC-20 volume.
+const OPENFOUR_CORE = '0xebe7b6c1089d9f72ad07f34e36d898e44e5e27f3'
+const TAPEFOUR_PRESET = '1778027615734'
+const TRADE_EXECUTED = 'event TradeExecuted(address indexed token, address indexed trader, uint256 indexed presetId, bool isBuy, address quoteAsset, address vault, uint256 requestedTokenAmount, uint256 tokenAmount, uint256 curveQuoteAmount, uint256 traderQuoteAmount, uint256 lastPrice, uint256 slippageLimit, uint256 protocolFee, uint256 taxFee, uint256 devFee, uint256 antiSniperFee, uint256 totalRaised, uint256 remainingForSale)'
 
-  let dailyVolume = options.createBalances()
-  const result = await queryDuneSql(options, query)
+const fetch = async (options: FetchOptions) => {
+  const dailyVolume = options.createBalances()
 
-  if (result && result.length > 0) {
-    dailyVolume.addUSDValue(result[0].daily_fees_usd * 100)
+  // V1: every curve is quoted in BNB
+  for (const eventAbi of V1_TRADE_EVENTS) {
+    const logs = await options.getLogs({ target: TOKEN_MANAGER_V1, eventAbi })
+    logs.forEach((log: any) => dailyVolume.add(WBNB, log.etherAmount))
   }
 
-  // await addGasTokensReceived({ multisigs: feeReceiverMultisig, balances: dailyVolume, options, fromAddresses })
-  // dailyVolume = dailyVolume.resizeBy(100) // because of 1% fixed platform fee as per docs
+  // V2: cost is in the quote token TokenManager2 records for the curve; address(0) means BNB
+  const costByToken: Record<string, bigint> = {}
+  for (const eventAbi of V2_TRADE_EVENTS) {
+    const logs = await options.getLogs({ target: TOKEN_MANAGER_V2, eventAbi })
+    logs.forEach((log: any) => {
+      const token = log.token.toLowerCase()
+      costByToken[token] = (costByToken[token] ?? 0n) + BigInt(log.cost)
+    })
+  }
+  const tokens = Object.keys(costByToken)
+  const tokenInfos = await options.api.multiCall({ target: TOKEN_MANAGER_V2, abi: TOKEN_INFOS, calls: tokens })
+  tokens.forEach((token, i) => {
+    const quote = tokenInfos[i].quote.toLowerCase()
+    dailyVolume.add(quote === ADDRESSES.null ? WBNB : quote, costByToken[token].toString())
+  })
+
+  // OpenFour: quoteAsset is in the event
+  const trades = await options.getLogs({ target: OPENFOUR_CORE, eventAbi: TRADE_EXECUTED })
+  trades.forEach((log: any) => {
+    if (String(log.presetId) === TAPEFOUR_PRESET) return
+    dailyVolume.add(log.quoteAsset, log.isBuy ? log.traderQuoteAmount : log.curveQuoteAmount)
+  })
 
   return { dailyVolume }
 }
 
 const adapter: SimpleAdapter = {
-  version: 1,
+  version: 2,
   fetch,
   chains: [CHAIN.BSC],
   start: '2024-12-25',
-  dependencies: [Dependencies.DUNE],
-  isExpensiveAdapter: true,
+  pullHourly: true,
+  methodology: {
+    Volume: "Every buy and sell on four.meme's bonding curves, classic and OpenFour, valued in each curve's quote token (BNB, a stablecoin or a tokenized stock). Trades after a token migrates to a DEX and TapeFour NFT fundraising are excluded.",
+  },
 }
 
 export default adapter

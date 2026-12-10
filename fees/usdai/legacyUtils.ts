@@ -1,8 +1,10 @@
+import ADDRESSES from '../../helpers/coreAssets.json'
 import { FetchOptions } from "../../adapters/types";
+import { METRICS } from "./metrics"
 
 // Two legacy pools for GPU-financing, both using USDC as currency token
 
-const USDC = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
+const USDC = ADDRESSES.arbitrum.USDC_CIRCLE;
 
 const DECODE_LOAN_RECEIPT_ABI = 'function decodeLoanReceipt(bytes calldata loanReceipt) pure returns ((uint8 version, uint256 principal, uint256 repayment, uint256 adminFee, address borrower, uint64 maturity, uint64 duration, address collateralToken, uint256 collateralTokenId, uint16 collateralWrapperContextLen, bytes collateralWrapperContext, (uint128 tick, uint128 used, uint128 pending)[] nodeReceipts))';
 
@@ -74,9 +76,9 @@ export async function processPoolLoans(
       const adminFee = interest * ADMIN_FEE_RATE / BASIS_POINTS_SCALE;
 
       // Add interest to fees, revenue, and supply side revenue
-      dailyFees.add(USDC, interest);
-      dailyRevenue.add(USDC, adminFee);
-      dailySupplySideRevenue.add(USDC, interest - adminFee);
+      dailyFees.add(USDC, interest, METRICS.ASSET_YIELDS_GPU_FINANCING);
+      dailyRevenue.add(USDC, adminFee, METRICS.ASSET_YIELDS_GPU_FINANCING_TO_PROTOCOL);
+      dailySupplySideRevenue.add(USDC, interest - adminFee, METRICS.ASSET_YIELDS_GPU_FINANCING_TO_SUSDAI);
     } catch (e) {
       console.error(`Error processing loan ${log.loanReceiptHash}:`, e);
       throw e

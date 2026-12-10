@@ -52,7 +52,7 @@ const chains: Record<string, string> = {
     [CHAIN.DOGECHAIN]: 'dogecoin',
     [CHAIN.FILECOIN]: 'filecoin',
     [CHAIN.FLOW]: 'flow',
-    [CHAIN.HEDERA]: 'hedera', 
+    [CHAIN.HEDERA]: 'hedera',
     [CHAIN.ICP]: 'icp',
     [CHAIN.SUI]: 'sui',
     [CHAIN.UNICHAIN]: 'unichain',
@@ -84,7 +84,12 @@ const chains: Record<string, string> = {
     [CHAIN.WAX]: 'wax',
     [CHAIN.XDC]: 'xdc',
     [CHAIN.NEO]: 'neo',
-    [CHAIN.HEMI]: 'hemi'
+    [CHAIN.HEMI]: 'hemi',
+    [CHAIN.ZILLIQA]: 'zilliqa',
+    [CHAIN.MONAD]: 'monad',
+    [CHAIN.MEGAETH]: 'megaeth',
+    [CHAIN.PLASMA]: 'plasma',
+    [CHAIN.HYPERLIQUID]: 'hyper-evm',
 };
 
 interface ApiResponse {
@@ -94,18 +99,22 @@ interface ApiResponse {
   total_transaction_count: string;
 }
 
-const BadDataDays = [1758931200, 1759190400]
+const BadDataDays: Partial<Record<string, number[]>> = {
+    [CHAIN.ARBITRUM]: [1758931200, 1759190400],
+    [CHAIN.POLYGON]: [1787961600],
+}
 
 const fetch: any = async (options: FetchOptions): Promise<FetchResult> => {
   const response: ApiResponse = (
-    await fetchURL(`https://api.rubic.exchange/api/stats/defilama_crosschain?date=${options.startTimestamp}&network=${chains[options.chain]}`, 3)
+    // Rubic expects the UTC calendar-day timestamp; startTimestamp is one second before the day.
+    await fetchURL(`https://api.rubic.exchange/api/stats/defilama_crosschain?date=${options.startOfDay}&network=${chains[options.chain]}`, 3)
   );
 
   let dailyBridgeVolume = response?.daily_volume_in_usd || '0'
-  if (BadDataDays.includes(options.startOfDay) && options.chain === CHAIN.ARBITRUM) {
+  if (BadDataDays[options.chain]?.includes(options.startOfDay)) {
     // bad data
     dailyBridgeVolume = '0';
-  }response?.daily_volume_in_usd || '0'
+  }
 
   return {
     dailyBridgeVolume,
@@ -122,7 +131,7 @@ const adapter: SimpleAdapter = {
       }
     ])
   ),
-  version: 2
+  version: 1
 };
 
 export default adapter;

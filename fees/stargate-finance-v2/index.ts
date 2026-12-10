@@ -7,10 +7,26 @@ type IAddress = {
   [s: string | Chain]: string[];
 };
 
+interface withdrawalLog {
+  address: string;
+  amountSD: bigint;
+}
+
 const abi = {
   token: "address:token",
   fee: "uint64:treasuryFee",
+  decimals: "erc20:decimals",
+  withdrawals: "event TreasuryFeeWithdrawn(address to, uint64 amountSD)"
 };
+
+const SHARED_DECIMALS = 6n;
+const NATIVE_DECIMALS = 18n;
+
+function toLocalDecimals(amountSD: bigint, localDecimals: bigint) {
+  return localDecimals >= SHARED_DECIMALS
+    ? amountSD * 10n ** (localDecimals - SHARED_DECIMALS)
+    : amountSD / 10n ** (SHARED_DECIMALS - localDecimals);
+}
 
 const contracts: IAddress = {
   [CHAIN.ETHEREUM]: [
@@ -19,6 +35,7 @@ const contracts: IAddress = {
     "0x933597a323Eb81cAe705C5bC29985172fd5A3973",
     "0xcDafB1b2dB43f366E48e6F614b8DCCBFeeFEEcD3",
     "0x268Ca24DAefF1FaC2ed883c598200CcbB79E931D",
+    "0x783129e4d7bA0Af0c896C239E57c06DF379aAE8C",
   ],
   [CHAIN.BSC]: [
     "0x138EB30f73BC423c6455C53df6D89CB01d9eBc63",
@@ -91,7 +108,7 @@ const contracts: IAddress = {
     ADDRESSES.fuse.WETH_3
   ],
   [CHAIN.SONIC]: [
-    "0x45d417612e177672958dC0537C45a8f8d754Ac2E"
+    "0xa272FFe20cFFe769CDFc4b63088DCD2C82A2D8f9"
   ],
   [CHAIN.SONEIUM]:[
     "0x45f1A95A4D3f3836523F5c83673c797f4d4d263B",
@@ -102,30 +119,49 @@ const contracts: IAddress = {
   ],
   [CHAIN.SWELLCHAIN]:[
     "0xCc0587aeBDa397146cc828b445dB130a94486e74"
+  ],
+  [CHAIN.CORE]: [
+    ADDRESSES.fuse.WETH_3,
+    "0x45f1A95A4D3f3836523F5c83673c797f4d4d263B",
+  ],
+  [CHAIN.DOMA]: [
+    "0x5d46805bBFACa875a96eBbD22aAa3dE4a81180F5"
   ]
 };  
 
 async function getPoolFees(
-  { api, fromApi, toApi, createBalances }: FetchOptions,
+  { api, fromApi, toApi, createBalances, getLogs, startTimestamp, endTimestamp }: FetchOptions,
   contracts: string[]
 ): Promise<FetchResultV2> {
   const dailyFees = createBalances();
+  
+  // skip sei on 2026-01-26 because there's a withdrawal and getLogs is disabled for sei
+  if (api.chain === CHAIN.SEI && startTimestamp >= 1769299199 && endTimestamp <= 1769385600) {
+    return { dailyFees, dailyRevenue: dailyFees }
+  }
 
-  const [assets, prevFees, currFees] = await Promise.all([
+  const [assets, prevFees, currFees, withdrawals] = await Promise.all([
     api.multiCall({ calls: contracts, abi: abi.token, permitFailure: true }),
     fromApi.multiCall({ calls: contracts, abi: abi.fee, permitFailure: true }),
     toApi.multiCall({ calls: contracts, abi: abi.fee, permitFailure: true }),
+    api.chain === CHAIN.SEI
+       ? contracts.map(() => [])
+       : getLogs({ targets: contracts, eventAbi: abi.withdrawals, flatten: false })
   ]);
-
+  const erc20Assets = assets.filter((asset: string) => asset && asset !== ADDRESSES.null);
+  const erc20Decimals = await api.multiCall({ calls: erc20Assets, abi: abi.decimals });
+  const decimalsByAsset: Record<string, bigint> = {};
+  erc20Assets.forEach((asset: string, i: number) => decimalsByAsset[asset] = BigInt(erc20Decimals[i]));
   assets.forEach((asset, index) => {
     const prevFee = prevFees[index];
     const currFee = currFees[index];
-
-    if (!prevFee || !currFee) return;
-    dailyFees.add(asset, currFees[index] - prevFees[index]);
+    if (prevFee == null || currFee == null) return;
+    const withdrawn = (withdrawals[index] || []).reduce((acc: bigint, log: withdrawalLog) => acc + log.amountSD, 0n);
+    const amountSD = BigInt(currFee) - BigInt(prevFee) + withdrawn;
+    const decimals = asset === ADDRESSES.null ? NATIVE_DECIMALS : decimalsByAsset[asset];
+    dailyFees.add(asset, toLocalDecimals(amountSD, decimals));
   });
-
-  return { dailyFees };
+  return { dailyFees, dailyRevenue: dailyFees };
 }
 
 function adapterByChain(contracts: string[], timestamp: number) {
@@ -137,16 +173,18 @@ function adapterByChain(contracts: string[], timestamp: number) {
 
 const timestamp = 1716892946;
 const adapter: Adapter = {
-  adapter: Object.keys(contracts).reduce((acc, chain: Chain) => {
+  adapter: Object.keys(contracts).reduce((acc: Record<string, any>, chain: Chain) => {
     acc[chain] = {
       ...adapterByChain(contracts[chain], timestamp),
     };
     return acc;
   }, {}),
   version: 2,
+  pullHourly: true,
   allowNegativeValue: true, // due to bridge gas fees
   methodology: {
     Fees: "All fees paid by users while using Stargate bridge.",
+    Revenue: 'Total bridge fees paid by users',
   }
 };
 

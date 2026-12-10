@@ -1,6 +1,7 @@
 import fetchURL from "../utils/fetchURL";
 import { FetchOptions, SimpleAdapter } from "../adapters/types";
 import { CHAIN } from "../helpers/chains";
+import { METRIC } from "../helpers/metrics";
 
 const feesQueryURL = "https://app.echelon.market/api/defillama/fees?timeframe=";
 const revenueQueryURL = "https://app.echelon.market/api/defillama/revenue?timeframe=";
@@ -37,15 +38,32 @@ const config: Record<string, { fees: (endTimestamp: number, timeframe: string) =
   },
 }
 
-const sumValues = (data: IVolumeall[]) => 
+const sumValues = (data: IVolumeall[]) =>
   data.reduce((partialSum: number, a: IVolumeall) => partialSum + a.value, 0);
-    
-const fetch = async (timestamp: number, _:any, options: FetchOptions) => {
-  const dayFeesQuery = (await fetchURL(config[options.chain].fees(timestamp, "1D")))?.data;
-  const dailyFees = sumValues(dayFeesQuery);
 
-  const dayRevenueQuery = (await fetchURL(config[options.chain].revenue(timestamp, "1D")))?.data;
-  const dailyRevenue = sumValues(dayRevenueQuery);
+// The API returns HTTP 200 `{}` for a valid network on a day with no fee rows
+// (Movement activity has decayed to near zero, so whole days can have no rows),
+// while a removed/invalid network returns HTTP 400 {"error":"Invalid network"},
+// which fetchURL throws on. So an empty object is a zero day, not a broken source;
+// any other unexpected shape still throws.
+const getRows = async (url: string): Promise<IVolumeall[]> => {
+  const res = await fetchURL(url);
+  if (Array.isArray(res?.data)) return res.data;
+  if (res && typeof res === "object" && !Array.isArray(res) && Object.keys(res).length === 0) return [];
+  throw new Error(`Unexpected response shape from ${url}: ${JSON.stringify(res).slice(0, 200)}`);
+};
+
+const fetch = async (options: FetchOptions) => {
+  const dailyFees = options.createBalances();
+  const dailyRevenue = options.createBalances();
+
+  const dayFeesQuery = await getRows(config[options.chain].fees(options.toTimestamp, "1D"));
+  const feesValue = sumValues(dayFeesQuery);
+  dailyFees.addUSDValue(Number(feesValue), 'Lending Fees');
+
+  const dayRevenueQuery = await getRows(config[options.chain].revenue(options.toTimestamp, "1D"));
+  const revenueValue = sumValues(dayRevenueQuery);
+  dailyRevenue.addUSDValue(Number(revenueValue), 'Protocol Share');
 
   return {
     dailyFees,
@@ -58,6 +76,18 @@ const methodology = {
   Fees: "Total fees comprise borrowing origination fees, accumulated interest (from both protocol and lenders), and liquidation fees",
   Revenue: "Revenue includes protocol fees, protocol share of interest fees, and protocol share of liquidation fees",
   ProtocolRevenue: "Revenue includes protocol fees, protocol share of interest fees, and protocol share of liquidation fees",
+}
+
+const breakdownMethodology = {
+  Fees: {
+    'Lending Fees': 'Total fees from borrowing origination fees, accumulated interest paid by borrowers, and liquidation penalties',
+  },
+  Revenue: {
+    'Protocol Share': 'Protocol\'s portion of lending fees including protocol fees, protocol share of borrow interest, and protocol share of liquidation fees',
+  },
+  ProtocolRevenue: {
+    'Protocol Share': 'Protocol\'s portion of lending fees including protocol fees, protocol share of borrow interest, and protocol share of liquidation fees',
+  },
 }
 
 const adapter: SimpleAdapter = {
@@ -73,6 +103,7 @@ const adapter: SimpleAdapter = {
     },
   },
   methodology,
+  breakdownMethodology,
 };
 
 export default adapter;

@@ -11,26 +11,30 @@ interface ChainMapping {
 }
 
 export const chainMap: ChainMapping = {
-  ethereum: 'ethereum',
-  base: 'base',
-  optimism: 'optimism',
-  scroll: 'scroll',
-  bsc: 'bsc',
-  arbitrum: 'arbitrum',
-  polygon: 'polygon',
-  blast: 'blast',
-  celo: 'celo',
-  berachain: 'berachain',
-  sonic: 'sonic',
-  mantle: 'mantle',
-  linea: 'linea',
-  sei: 'sei',
-  ripple: 'ripple',
-  ronin: 'ronin',
-  fraxtal: 'fraxtal',
-  metis: 'metis',
-  unichain: 'unichain',
-  mode: 'mode',
+  [CHAIN.ETHEREUM]: 'ethereum',
+  [CHAIN.BASE]: 'base',
+  [CHAIN.OPTIMISM]: 'optimism',
+  [CHAIN.SCROLL]: 'scroll',
+  [CHAIN.BSC]: 'bsc',
+  [CHAIN.ARBITRUM]: 'arbitrum',
+  [CHAIN.POLYGON]: 'polygon',
+  [CHAIN.BLAST]: 'blast',
+  [CHAIN.CELO]: 'celo',
+  [CHAIN.BERACHAIN]: 'berachain',
+  [CHAIN.CORE]: 'core',
+  [CHAIN.SONIC]: 'sonic',
+  [CHAIN.MANTLE]: 'mantle',
+  [CHAIN.LINEA]: 'linea',
+  [CHAIN.SEI]: 'sei',
+  [CHAIN.RIPPLE]: 'ripple',
+  [CHAIN.RONIN]: 'ronin',
+  [CHAIN.FRAXTAL]: 'fraxtal',
+  [CHAIN.METIS]: 'metis',
+  [CHAIN.UNICHAIN]: 'unichain',
+  [CHAIN.MODE]: 'mode',
+  [CHAIN.XLAYER]: 'x_layer',
+  [CHAIN.XDC]: 'xdc_network',
+  [CHAIN.FANTOM]: 'fantom',
 };
 
 
@@ -50,6 +54,10 @@ export const fetchTransactionFees = async (options: FetchOptions): Promise<Balan
 
   const dailyFees = options.createBalances();
   const res = await queryAllium(query);
+  // SUM over no rows is NULL: Allium has not indexed this window (lag or a stalled chain feed), never a real zero
+  if (res[0]?.tx_fees == null) {
+    throw new Error(`[Pull fees transactions] Allium ${chainKey}.raw.transactions has no rows in the window`);
+  }
   dailyFees.addGasToken(res[0].tx_fees, METRIC.TRANSACTION_GAS_FEES);
   return dailyFees;
 };
@@ -58,7 +66,7 @@ export function fetchChainTransactionFeesExport({ chain, start }: { chain: CHAIN
   return {
     adapter: {
       [chain]: {
-        fetch: async (_a: any, _b: any, options: FetchOptions) => {
+        fetch: async (options: FetchOptions) => {
           const transactionFees = await fetchTransactionFees(options)
           return {
             dailyFees: transactionFees,
@@ -76,30 +84,26 @@ export function fetchChainTransactionFeesExport({ chain, start }: { chain: CHAIN
 }
 
 export const chainAdapter = (adapterKey: string, assetID: string, startTime: number) => {
-  const fetch = async (timestamp: number) => {
-    const today = new Date(getTimestampAtStartOfDayUTC(timestamp) * 1000).toISOString()
-    const yesterday = new Date(getTimestampAtStartOfPreviousDayUTC(timestamp) * 1000).toISOString()
-    const dailyFee = await getOneDayFees(assetID, yesterday, today);
-
-    return {
-      timestamp,
-      dailyFees: dailyFee,
-    };
+  const fetch = async (options: FetchOptions) => {
+    const today = new Date(getTimestampAtStartOfDayUTC(options.toTimestamp) * 1000).toISOString()
+    const yesterday = new Date(getTimestampAtStartOfPreviousDayUTC(options.toTimestamp) * 1000).toISOString()
+    const dailyFees = await getOneDayFees(assetID, yesterday, today);
+    return { dailyFees };
   };
 
   return {
     [adapterKey]: {
-      fetch: fetch,
+      fetch,
       start: startTime
     }
   }
 };
 
 export const getOneDayFees = async (assetID: string, startDate: string, endDate: string) => {
-  const result = await httpGet(`https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?page_size=10000&metrics=FeeTotUSD&assets=${assetID}&start_time=${startDate}&end_time=${endDate}`);
+  const result = await httpGet(`https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=${assetID}&metrics=FeeTotNtv&start_time=${startDate}&end_time=${endDate}&frequency=1d`);
   if (!result.data[0]) {
     throw new Error(`Failed to fetch CoinMetrics data for ${assetID} on ${endDate}`);
   }
 
-  return parseFloat(result.data[1]['FeeTotUSD']);
+  return parseFloat(result.data[1]['FeeTotNtv']);
 }

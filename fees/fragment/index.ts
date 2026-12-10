@@ -2,75 +2,156 @@ import { FetchOptions, SimpleAdapter, FetchResult, Dependencies } from "../../ad
 import { CHAIN } from "../../helpers/chains";
 import { queryDuneSql } from "../../helpers/dune";
 
-async function fetch(_a: any, _b: any, options: FetchOptions): Promise<FetchResult> {
-  
-    const query = `
-      with received as (
-        select
-          sum(value / 1e9) as ton_received
-          from ton.messages
-          where direction = 'in'
-        and destination in (
-          UPPER('0:852443f8599fe6a5da34fe43049ac4e0beb3071bb2bfb56635ea9421287c283a'), --stars
-          UPPER('0:5e69bec3dfc448c32a5e81b37b619810cf00db6fc41f30cc18f28b89737a8f97'), --ads
-          UPPER('0:408da3b28b6c065a593e10391269baaa9c5f8caebc0c69d9f0aabbab2a99256b') --marketplace
-      ) 
-        and block_time>=from_unixtime(${options.fromTimestamp}) and block_time<from_unixtime(${options.toTimestamp})),
-      sent as (
-        select
-          sum(value / 1e9) as ton_sent
-          from ton.messages
-          where direction = 'out'
-        and source in (
-          UPPER('0:e6f3d8824f46b1efbab9afc684793428c55fed69b46a15a49be69a29bc49e530'), --star rewards
-          UPPER('0:43512860d54980cf24d59868a30e679927fb1373c10964db7500edcdf690abc4') --ad rewards
-      ) 
-        and block_time>=from_unixtime(${options.fromTimestamp}) and block_time<from_unixtime(${options.toTimestamp}))
+/**
+ * All Fragment wallet addresses from ton-labels (https://github.com/ton-studio/ton-labels).
+ * Query: SELECT address FROM dune.ton_foundation.dataset_labels WHERE label = 'fragment'
+ */
+const FRAGMENT_ADDRESSES = [
+  '0:E6F3D8824F46B1EFBAB9AFC684793428C55FED69B46A15A49BE69A29BC49E530',
+  '0:5E69BEC3DFC448C32A5E81B37B619810CF00DB6FC41F30CC18F28B89737A8F97',
+  '0:852443F8599FE6A5DA34FE43049AC4E0BEB3071BB2BFB56635EA9421287C283A',
+  '0:408DA3B28B6C065A593E10391269BAAA9C5F8CAEBC0C69D9F0AABBAB2A99256B',
+  '0:43512860D54980CF24D59868A30E679927FB1373C10964DB7500EDCDF690ABC4',
+  '0:158136239ADB15DD59DF90C641F9EFD312CFEB8664F218F4C3E5FCE9D95E6C07',
+  '0:68F3A076D3451A18FD41E05C71B4C020545D46B2757064E65825DED0C49BF02C',
+  '0:80D78A35F955A14B679FAA887FF4CD5BFC0F43B4A4EEA2A7E6927F3701B273C2',
+];
 
-      select  
-        coalesce(ton_received, 0) as ton_received,
-        coalesce(ton_sent, 0) as ton_sent
-      from sent full outer join received on 1=1;`;
+/**
+ * Telegram Usernames NFT collection (ton-labels: "Telegram Usernames NFT collection"). A bid that opens a
+ * username auction is paid to the collection, which forwards it in full to the new NFT item contract, so its
+ * in- and outflows are a pass-through: it stays in FRAGMENT_ADDRESSES as internal but is not counted as fees or
+ * payouts. Fragment's take is counted when the item pays a Fragment wallet at the end of the auction: the whole
+ * winning bid on a primary sale, only the 5% royalty on a resale, where the seller gets the rest.
+ */
+const USERNAMES_COLLECTION = '0:80D78A35F955A14B679FAA887FF4CD5BFC0F43B4A4EEA2A7E6927F3701B273C2';
 
-    const queryResults = await queryDuneSql(options, query);
-    
-    if (!queryResults[0] || !queryResults[0].ton_received ||!queryResults[0].ton_sent) {
-      throw new Error('query Dune return null result');
-    }
-    if(queryResults[0].ton_sent>queryResults[0].ton_received)
-      throw new Error("Rewards exceed payments, possibly due to more onchain redeems of offchain purchased stars");
-    
-    const dailyFees = options.createBalances();
-    dailyFees.addCGToken("the-open-network", queryResults[0].ton_received);
+// USDT on TON (EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs). Fragment takes USDT for Stars, Premium and Ads
+// (ton-labels: "Fragment USDT jetton wallet"), paid in volume from 2026-05-11.
+const USDT_MASTER = '0:B113A994B5024A16719F69139328EB759596C38A25F59028B146FECDC3621DFE';
 
-    const dailySupplySideRevenue = options.createBalances();
-    dailySupplySideRevenue.addCGToken("the-open-network", queryResults[0].ton_sent);
+/**
+ * Telegram-controlled wallets (label = 'telegram' in ton-labels). These send
+ * operational funding to Fragment and receive returns. Excluded on both sides
+ * to avoid counting internal Telegram <-> Fragment flows as user fees or payouts.
+ */
+const TELEGRAM_WALLETS = [
+  '0:8C397C43F9FF0B49659B5D0A302B1A93AF7CCC63E5F5C0C4F25A9DC1F8B47AB3', // Telegram Treasury
+  '0:2ECF5E47D591EB67FA6C56B02B6BB1DE6A530855E16AD3082EAA59859E8D5FDC', // Telegram Team
+  '0:99DC29AD86155121C8B0CE9B75542D1714F06B3FA42F5472D97BF61DC78E9048', // Telegram operations deployer/funder (vesting & validator wallets)
+];
 
-    const dailyRevenue = dailyFees.clone();
-    dailyRevenue.subtract(dailySupplySideRevenue);
+async function fetch(options: FetchOptions): Promise<FetchResult> {
+  // Workaround for dune indexing issue: a day's ton.messages rows can carry an _ingested_at more than two hours
+  // after the day ends (up to 7.25 hours on 2026-06-02..11-01). With a two hour wait those days were stored near
+  // zero, and the message_count check below does not catch them. ton.jetton_events (the USDT leg) loads each day
+  // as one batch, at most 7.25 hours after the day ends on 2026-05-11..11-06, so the same wait covers it.
+  const now = Date.now()
+  const tenHoursAgo = now - (10 * 60 * 60 * 1000)
+  if ((options.toTimestamp * 1000) > tenHoursAgo) {
+      console.log("End timestamp is less than 10 hours ago, skipping fetch due to dune indexing delay", new Date(options.toTimestamp * 1000).toISOString(), new Date(tenHoursAgo).toISOString())
+      throw new Error("End timestamp is less than 10 hours ago, skipping due to dune indexing delay")
+  }
 
-    return {
-        dailyFees,
-        dailyRevenue,
-        dailyProtocolRevenue: dailyRevenue,
-        dailySupplySideRevenue,
-    }
+  const fragmentAddressList = FRAGMENT_ADDRESSES.map(a => `'${a}'`).join(', ');
+  const telegramAddressList = TELEGRAM_WALLETS.map(a => `'${a}'`).join(', ');
+
+  // One Dune execution reads both legs. message_count and transfer_count are each window's total row count
+  // (all TON messages, all USDT transfers on TON): they separate a day Fragment really took nothing from a day
+  // the table has not been loaded for, which the sums cannot do on their own.
+  const query = `
+    WITH ton_leg AS (
+      SELECT
+        COUNT(*) AS message_count,
+        COALESCE(SUM(CASE WHEN destination IN (${fragmentAddressList})
+                           AND destination <> '${USERNAMES_COLLECTION}'
+                           AND source NOT IN (${fragmentAddressList})
+                           AND source NOT IN (${telegramAddressList})
+                          THEN value / 1e9 END), 0) AS ton_received,
+        COALESCE(SUM(CASE WHEN source IN (${fragmentAddressList})
+                           AND source <> '${USERNAMES_COLLECTION}'
+                           AND destination NOT IN (${fragmentAddressList})
+                           AND destination NOT IN (${telegramAddressList})
+                          THEN value / 1e9 END), 0) AS ton_sent
+      FROM ton.messages
+      WHERE direction = 'in'
+        AND NOT bounced
+        AND value > 0
+        AND block_time >= from_unixtime(${options.fromTimestamp})
+        AND block_time < from_unixtime(${options.toTimestamp})
+    ),
+    usdt_leg AS (
+      SELECT
+        COUNT(*) AS transfer_count,
+        COALESCE(SUM(CASE WHEN destination IN (${fragmentAddressList})
+                           AND destination <> '${USERNAMES_COLLECTION}'
+                           AND source NOT IN (${fragmentAddressList})
+                           AND source NOT IN (${telegramAddressList})
+                          THEN CAST(amount AS DOUBLE) / 1e6 END), 0) AS usdt_received
+      FROM ton.jetton_events
+      WHERE type = 'transfer'
+        AND NOT tx_aborted
+        AND jetton_master = '${USDT_MASTER}'
+        AND block_time >= from_unixtime(${options.fromTimestamp})
+        AND block_time < from_unixtime(${options.toTimestamp})
+    )
+    SELECT * FROM ton_leg CROSS JOIN usdt_leg`;
+
+  const [row] = await queryDuneSql(options, query);
+
+  if (!row) {
+    throw new Error('Dune query returned no results');
+  }
+
+  if (row.ton_received == null || row.ton_sent == null || row.usdt_received == null) {
+    throw new Error(`Unexpected Dune result shape: ${JSON.stringify(row)}`);
+  }
+
+  // A TON day carries millions of messages and USDT transfers, so an empty window means the table has not
+  // been loaded that far yet rather than that nothing happened. Publishing the sums as a zero day would bury it.
+  if (Number(row.message_count) === 0) {
+    throw new Error(`ton.messages has no rows for ${options.dateString}, refusing to report it as a zero fee day`);
+  }
+  if (Number(row.transfer_count) === 0) {
+    throw new Error(`ton.jetton_events has no USDT transfers for ${options.dateString}, refusing to report it as zero USDT`);
+  }
+
+  const dailyFees = options.createBalances();
+  dailyFees.addCGToken("the-open-network", row.ton_received);
+  dailyFees.addCGToken("tether", row.usdt_received);
+
+  const dailySupplySideRevenue = options.createBalances();
+  dailySupplySideRevenue.addCGToken("the-open-network", row.ton_sent);
+
+  const dailyRevenue = dailyFees.clone();
+  dailyRevenue.subtract(dailySupplySideRevenue);
+
+  return {
+      dailyFees,
+      dailyUserFees: dailyFees.clone(),
+      dailyRevenue,
+      dailyProtocolRevenue: dailyRevenue.clone(),
+      dailySupplySideRevenue,
+  }
 }
 
 const methodology = {
-    Fees: "Includes NFT marketplace fees(auction fees of usernames and numbers, telegram premium), fees to buy telegram ads ,stars etc ",
-    Revenue: "All fees excluding ad and star rewards",
-    ProtocolRevenue: "All the revenue goes to protocol",
-    SupplySideRevenue: "Ad rewards and star rewards shared among channel and bot owners"
+  Fees: "All TON and USDT payments received by Fragment wallets, excluding Telegram-controlled wallet flows and inter-Fragment wallet transfers. Covers: Telegram Stars, Ads, Premium, Gift Market, Gateway, username auctions, and Telegram Gifts. Bids passing through the Telegram Usernames NFT collection on their way to the auction contracts are not counted; what reaches a Fragment wallet afterwards is: the whole winning bid on a primary sale, the 5% royalty on a resale.",
+  UserFees: "TON and USDT paid by users to Fragment wallets for Telegram Stars, Ads, Premium, Gift Market, Gateway, username auctions and Telegram Gifts, excluding Telegram-controlled wallet flows and inter-Fragment wallet transfers.",
+  Revenue: "TON and USDT payments to Fragment minus the TON rewards it pays out to bot developers, channel owners and users. Note: Stars purchased via Apple Pay/Google Pay are settled off-chain but paid out on-chain, so on-chain revenue may understate actual revenue.",
+  ProtocolRevenue: "TON and USDT payments to Fragment minus the TON rewards it pays out, all kept by Telegram (Fragment's operator). Stars purchased via Apple Pay/Google Pay are settled off-chain but paid out on-chain, so this may understate actual revenue.",
+  SupplySideRevenue: "All TON paid out by Fragment wallets to external addresses, excluding Telegram-controlled wallet returns, inter-Fragment transfers and bids forwarded by the Usernames collection. Primarily: bot developer rewards, channel owner rewards, and user Stars rewards."
 };
 
 const adapter: SimpleAdapter = {
-    fetch,
-    chains: [CHAIN.TON],
-    start: '2024-10-01',
-    methodology,
-    isExpensiveAdapter: true,
-    dependencies: [Dependencies.DUNE]
+  version: 1,
+  fetch,
+  chains: [CHAIN.TON],
+  start: '2024-10-01',
+  methodology,
+  isExpensiveAdapter: true,
+  allowNegativeValue: true, // Revenue can be negative when rewards exceed payments due to more onchain redeems of offchain purchased stars
+  dependencies: [Dependencies.DUNE]
 }
 
 export default adapter;

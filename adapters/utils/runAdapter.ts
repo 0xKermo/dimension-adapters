@@ -2,9 +2,10 @@ import * as sdk from '@defillama/sdk';
 import { Balances, ChainApi, elastic, getEventLogs, getProvider } from '@defillama/sdk';
 import * as _env from '../../helpers/env';
 import { getBlock } from "../../helpers/getBlock";
-import { getUniqStartOfTodayTimestamp } from '../../helpers/getUniSubgraphFees';
+import { getUniqStartOfTodayTimestamp } from '../../helpers/getUniSubgraphVolume';
 import { getDateString } from '../../helpers/utils';
-import { accumulativeKeySet, BaseAdapter, BaseAdapterChainConfig, ChainBlocks, Fetch, FetchGetLogsOptions, FetchOptions, FetchResponseValue, FetchV2, SimpleAdapter } from '../types';
+import { accumulativeKeySet, BaseAdapter, BaseAdapterChainConfig, ChainBlocks, FetchGetLogsOptions, FetchOptions, FetchResponseValue, FetchV2, SimpleAdapter } from '../types';
+import { CHAIN } from '../../helpers/chains';
 
 // to trigger inclusion of the env.ts file
 const _include_env = _env.getEnv('BITLAYER_RPC')
@@ -24,7 +25,15 @@ function genUID(length: number = 10): string {
   return result
 }
 
-const adapterRunResponseCache = {} as any
+function roundValue(value: any): number {
+  const num = Number(value)
+  const abs = Math.abs(num)
+  if (abs < 1) return +num.toFixed(4)
+  if (abs < 10) return +num.toFixed(2)
+  return +num.toFixed(0)
+}
+
+// const adapterRunResponseCache = {} as any
 
 export async function setModuleDefaults(module: SimpleAdapter) {
   const { chains = [], fetch, start, runAtCurrTime } = module
@@ -76,7 +85,8 @@ export async function setModuleDefaults(module: SimpleAdapter) {
 
 export function isHourlyAdapter(module: SimpleAdapter) {
   const adapterVersion = module.version
-  return adapterVersion === 2 && (module as any).pullHourly === true
+  const disablePullHourly = String(process.env.DISABLE_PULL_HOURLY) // for local testing purpose only
+  return adapterVersion === 2 && (module as any).pullHourly === true && disablePullHourly !== 'true'
 }
 
 export function isPlainDateArg(rawTimeArg?: string) {
@@ -85,37 +95,41 @@ export function isPlainDateArg(rawTimeArg?: string) {
 
 type AdapterRunOptions = {
   deadChains?: Set<string>, // chains that are dead and should be skipped
+  onlyChains?: Set<string>, // if set, run only these chains, used for chain level refills
+  allowChainFailures?: boolean, // if true (needs withMetadata), a failing chain does not fail the run: its data is left out and it is listed in failedChains
   module: SimpleAdapter,
   endTimestamp: number,
   name?: string,
   isTest?: boolean, // we print run response to console in test mode
   withMetadata?: boolean, // if true, returns metadata with the response
-  cacheResults?: boolean, // if true, caches the results in adapterRunResponseCache
+  cacheResults?: boolean, // deprecated, if true, caches the results in adapterRunResponseCache
   runWindowInSeconds?: number, // time window for which the adapter should run, default is 1 day
+  metadata?: {
+    [key: string]: any
+    adapterType?: string
+    protocolName?: string
+    name?: string
+    id?: string
+    runType?: string
+    isHourlyAdapter?: boolean
+  }
 }
 
 export default async function runAdapter(options: AdapterRunOptions) {
-  const { module, cacheResults = false } = options
+  const { module, name, isTest, metadata = {}, endTimestamp } = options
   if (!module) throw new Error('Module is not set')
 
   setModuleDefaults(module)
 
-  if (!cacheResults) return _runAdapter(options)
-
-  const runKey = getRunKey(options)
-
-  if (!adapterRunResponseCache[runKey]) adapterRunResponseCache[runKey] = _runAdapter(options)
-  else sdk.log(`[Dimensions run] Using cached results for ${runKey}`)
-  return adapterRunResponseCache[runKey].then((res: any) => clone(res))  // clone the object to avoid accidental mutation of the cached object
-
-  function clone(obj: any) {
-    return JSON.parse(JSON.stringify(obj))
+  // Count every http request made during the run (rpc per chain, indexer, subgraphs, fetchURL...) and
+  // write the per-chain totals to the adapter-calls index when it settles, see sdk.callStats
+  const callStatsMeta = {
+    application: 'dimensions', type: 'protocol',
+    name: name ?? metadata.name ?? 'unknown',
+    id: metadata.id, adapterType: metadata.adapterType, runType: metadata.runType ?? (isTest ? 'test' : undefined),
+    endTimestamp,
   }
-}
-
-function getRunKey(options: AdapterRunOptions) {
-  const randomUID = options.module._randomUID ?? genUID(10)
-  return `${randomUID}-${options.endTimestamp}-${options.withMetadata}`
+  return sdk.callStats.run(callStatsMeta, () => _runAdapter(options), { print: isTest })
 }
 
 const startOfDayIdCache: { [key: string]: string } = {}
@@ -133,8 +147,13 @@ async function _runAdapter({
   isTest = false,
   withMetadata = false,
   deadChains = new Set(),
+  onlyChains,
+  allowChainFailures = false,
   runWindowInSeconds = ONE_DAY_IN_SECONDS,
+  metadata = {},
 }: AdapterRunOptions) {
+  allowChainFailures = allowChainFailures && withMetadata
+  const failedChains: { chain: string, error: string }[] = []
   const cleanCurrentDayTimestamp = endTimestamp
   const adapterVersion = module.version
   const moduleUID = module._randomUID
@@ -175,7 +194,7 @@ async function _runAdapter({
   // Run prefetch if provided
   let preFetchedResults: any = null;
   if (typeof prefetch === 'function') {
-    const firstChain = chains.find(chain => validStart[chain]?.canRun);
+    const firstChain = chains.find(chain => validStart[chain]?.canRun && (!onlyChains || onlyChains.has(chain)));
     if (firstChain) {
       const options = await getOptionsObject({ timestamp: cleanCurrentDayTimestamp, chain: firstChain, chainBlocks, moduleUID, windowSize: WINDOW_SECONDS, });
       preFetchedResults = await prefetch(options);
@@ -195,6 +214,7 @@ async function _runAdapter({
       else
         console.log(`Skipping ${chain} because the configured start time is ${new Date(res.startTimestamp * 1e3).toUTCString()} \n\n`)
     }
+    if (onlyChains && !onlyChains.has(chain)) return false // chain level refill, skip chains that were not asked for
     return validStart[chain]?.canRun && !deadChains.has(chain)
   }).map(getChainResult))
 
@@ -206,6 +226,16 @@ async function _runAdapter({
   if (Object.keys(breakdownByLabel).length === 0) breakdownByLabel = undefined
   if (Object.keys(breakdownByLabelByChain).length === 0) breakdownByLabelByChain = undefined
 
+  // if the special chain_global metric is present, it holds the aggregated value for the metric, so we move it to the value field and remove it from the chains object to avoid double counting in the aggregated value
+  if (chains.length > 1 && chains.includes(CHAIN.CHAIN_GLOBAL)) {
+    Object.keys(aggregated).forEach(metricType => {
+      const metricObject = aggregated[metricType]
+      if (metricObject.chains[CHAIN.CHAIN_GLOBAL] !== undefined) {
+        metricObject.value = metricObject.chains[CHAIN.CHAIN_GLOBAL]
+        delete metricObject.chains[CHAIN.CHAIN_GLOBAL]
+      }
+    })
+  }
 
   const adaptorRecordV2JSON: any = {
     aggregated,
@@ -215,8 +245,36 @@ async function _runAdapter({
   }
 
 
-  if (withMetadata) return { response, adaptorRecordV2JSON, breakdownByToken }
+  if (withMetadata) return { response: response.filter(i => i), adaptorRecordV2JSON, breakdownByToken, failedChains }
   return response
+
+  // a chain can fail after part of its data was added, take all of it out again
+  function removeChainData(chain: string) {
+    Object.entries(aggregated).forEach(([recordType, metric]: any) => {
+      if (!(chain in metric.chains)) return
+      delete metric.chains[chain]
+      const values: number[] = Object.values(metric.chains)
+      if (!values.length) delete aggregated[recordType]
+      else metric.value = values.reduce((acc, value) => acc + value, 0)
+    })
+    delete breakdownByToken[chain]
+    Object.entries(breakdownByLabelByChain).forEach(([recordType, labels]: any) => {
+      Object.entries(labels).forEach(([label, chainValues]: any) => {
+        if (!(chain in chainValues)) return
+        delete chainValues[chain]
+        const values: number[] = Object.values(chainValues)
+        if (values.length) {
+          breakdownByLabel[recordType][label] = values.reduce((acc, value) => acc + value, 0)
+          return
+        }
+        delete labels[label]
+        delete breakdownByLabel[recordType][label]
+      })
+      if (Object.keys(labels).length) return
+      delete breakdownByLabelByChain[recordType]
+      delete breakdownByLabel[recordType]
+    })
+  }
 
   async function getChainResult(chain: string) {
     const startTime = getUnixTimeNow()
@@ -237,7 +295,12 @@ async function _runAdapter({
 
       let result: any
       if (adapterVersion === 1) {
-        result = await (fetchFunction as Fetch)(options.toTimestamp, chainBlocks, options);
+        // v1 fetch functions now take a single `options` arg (same shape as v2). Any adapter
+        // still on the legacy (timestamp, chainBlocks, options) signature will break here,
+        // which is intentional so the remaining un-migrated adapters surface.
+        result = await (fetchFunction as FetchV2)(options);
+        // v1 adapters may return their own `timestamp` (e.g. when reporting a previous day);
+        // when absent we leave it unset and let the caller default it.
       } else if (adapterVersion === 2) {
         result = await (fetchFunction as FetchV2)(options);
         result.timestamp = options.toTimestamp
@@ -248,7 +311,7 @@ async function _runAdapter({
       const improbableValue = 2e11 // 200 billion
 
       // validate and inject missing record if any
-      validateAdapterResult(result)
+      validateAdapterResult(result, module)
 
       // add missing metrics if need
       addMissingMetrics(chain, result)
@@ -275,7 +338,7 @@ async function _runAdapter({
             const breakData = breakdownByLabelByChain[recordType]
 
             for (let [label, labelValue] of Object.entries(labelBreakdown)) {
-              labelValue = +Number(labelValue).toFixed(0)  // ensure labelValue is rounded to integer
+              labelValue = roundValue(labelValue)
               aggData[label] = (aggData[label] || 0) + labelValue
               if (!breakData[label]) breakData[label] = {}
               breakData[label][chain] = labelValue
@@ -283,7 +346,7 @@ async function _runAdapter({
           }
         }
 
-        result[recordType] = +Number(result[recordType]).toFixed(0)
+        result[recordType] = roundValue(result[recordType])
         if (!aggregated[recordType]) aggregated[recordType] = { value: 0, chains: {} }
         aggregated[recordType].value += result[recordType]
         aggregated[recordType].chains[chain] = result[recordType]
@@ -317,7 +380,11 @@ async function _runAdapter({
 
         (error as any).chain = chain
       } catch { }
-      throw error
+      if (!allowChainFailures) throw error
+
+      removeChainData(chain)
+      failedChains.push({ chain, error: String((error as any)?.message ?? error).slice(0, 2000) })
+      return undefined
     }
   }
 
@@ -332,10 +399,18 @@ async function _runAdapter({
       return new Balances({ timestamp: closeToCurrentTime ? undefined : timestamp, chain: _chain })
     }
     const toTimestamp = timestamp - 1
-    const fromTimestamp = toTimestamp - windowSize
-    const getFromBlock = async () => await getBlock(fromTimestamp, chain)
+    const fromTimestamp = timestamp - windowSize
+    // Consecutive windows tile by timestamp (this fromTimestamp === previous toTimestamp + 1), but
+    // getBlock(fromTimestamp) and getBlock(previous toTimestamp) usually resolve to the same block, so
+    // that block's logs were counted in both windows (every hourly slot on ethereum). Start this window
+    // one block after the previous window's end block instead. Non-EVM chains return null, keep that.
+    const getSnapshotBlock = () => getBlock(fromTimestamp - 1, chain)
+    const getFromBlock = async () => {
+      const previousToBlock = await getSnapshotBlock()
+      return typeof previousToBlock === 'number' ? previousToBlock + 1 : previousToBlock
+    }
     const getToBlock = async () => await getBlock(toTimestamp, chain, chainBlocks)
-    const problematicChains = new Set(['sei', 'xlayer'])
+    const problematicChains = new Set(['sei',])
 
     const getLogs = async ({ target, targets, onlyArgs = true, fromBlock, toBlock, flatten = true, eventAbi, topics, topic, cacheInCloud = false, skipCacheRead = false, entireLog = false, skipIndexer, noTarget, ...rest }: FetchGetLogsOptions) => {
 
@@ -395,7 +470,7 @@ async function _runAdapter({
     let fromBlock, toBlock
     // we fetch current block and previous blocks only for evm chains/ chains we have RPC for
     if (getProvider(chain)) {
-      fromBlock = await getFromBlock()
+      fromBlock = await getSnapshotBlock()
       toBlock = await getToBlock()
     }
     const fromApi = new ChainApi({ chain, timestamp: fromTimestamp, block: fromBlock })
@@ -431,6 +506,7 @@ async function _runAdapter({
       moduleUID,
       startOfDayId: getStartOfDayId(startOfDay),
       streamLogs,
+      metadata,
     }
   }
 
@@ -441,10 +517,13 @@ async function _runAdapter({
   }
 
   async function setChainValidStart(chain: string) {
+    // Run every window that ends after the configured start. The server passes an end
+    // of D 23:59:59 (or HH:59:59 for hourly slices), so comparing against the window
+    // start (end - window) skipped the start day itself and its first hour.
     const cleanPreviousDayTimestamp = cleanCurrentDayTimestamp - ONE_DAY_IN_SECONDS
     let _start = adapterObject![chain]?.start ?? 0
     // Use root-level deadFrom if set, otherwise use chain-specific deadFrom
-    let _end = module.deadFrom ?? adapterObject![chain]?.deadFrom
+    let _end = module.deadFrom ?? adapterObject![chain]?.deadFrom ?? 32503593600
     if (typeof _start === 'string') _start = new Date(_start).getTime() / 1000
     if (typeof _end === 'string') _end = new Date(_end).getTime() / 1000
     // if (_start === undefined) return;
@@ -461,7 +540,7 @@ async function _runAdapter({
 
     if (typeof _start === 'number') {
       validStart[chain] = {
-        canRun: _start <= cleanPreviousDayTimestamp,
+        canRun: _start < cleanCurrentDayTimestamp,
         startTimestamp: _start
       }
       return;
@@ -482,7 +561,7 @@ async function _runAdapter({
       return defaultStart
     })
     validStart[chain] = {
-      canRun: typeof start === 'number' && start <= cleanPreviousDayTimestamp,
+      canRun: typeof start === 'number' && start < cleanCurrentDayTimestamp,
       startTimestamp: start
     }
   }
@@ -515,12 +594,12 @@ function subtractBalance(options: { balance: Balances, amount: FetchResponseValu
   }
 }
 
-function validateAdapterResult(result: any) {
+function validateAdapterResult(result: any, module: any) {
   // validate metrics
   //  this is to ensure that we do this validation only for the new adapters
   if (result.dailyFees && result.dailyFees instanceof Balances && result.dailyFees.hasBreakdownBalances()) {
     // should include atleast SupplySideRevenue or ProtocolRevenue or Revenue
-    if (!result.dailySupplySideRevenue && !result.dailyProtocolRevenue && !result.dailyRevenue) {
+    if (!result.dailySupplySideRevenue && !result.dailyProtocolRevenue && !result.dailyRevenue && !module?.skipBreakdownValidation) {
       throw Error('found dailyFees record but missing all dailyRevenue, dailySupplySideRevenue, dailyProtocolRevenue records')
     }
   }

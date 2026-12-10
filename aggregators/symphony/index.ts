@@ -2,7 +2,7 @@ import { Adapter, FetchOptions, FetchResultVolume } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
 import fetchURL from "../../utils/fetchURL";
 
-const API_ENDPOINT = "http://stats.symphony.ag/api/v1/stats";
+const API_ENDPOINT = "https://stats.symphony.ag/api/v1/stats";
 
 interface IVolumeResponse {
     last24Hours: {
@@ -18,7 +18,7 @@ const fetch = async (options: FetchOptions): Promise<FetchResultVolume> => {
 };
 
 const adapter: Adapter = {
-    version: 2,
+    version: 1,
     methodology: 'Tracks the total value of all trades executed through Symphony Aggregator on SEI chain. Volume is calculated by summing the USD value of all trades.',
     fetch,
     adapter: {

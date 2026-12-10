@@ -16,7 +16,8 @@ const solana_fee_wallet_addresses = [
 
 const solana_blacklist_mints = [
   'DWxU1Ew5yjFebSui8xzRYPE3FwgGzp8F1iKcQFyUezJX',
-  '2xaPstY4XqJ2gUA1mpph3XmvmPZGuTuJ658AeqX3gJ6F'
+  '2xaPstY4XqJ2gUA1mpph3XmvmPZGuTuJ658AeqX3gJ6F',
+  'Dsx5h4jk8vyQjd8B9JF9cydNTz87KgPqUG2QCGH9PjCh',
 ];
 
 // ETH fee wallet addresses
@@ -24,10 +25,15 @@ const eth_fee_wallet_addresses = [
   '0x1bcc58d165e5374d7b492b21c0a572fd61c0c2a0',
   '0x7afa9d836d2fccf172b66622625e56404e465dbd',
   '0x2cffed5d56eb6a17662756ca0fdf350e732c9818',
+  // Took over from 0x2cffed5d on 2026-10-06. No transfer links the two wallets, the tie is behavioural: same 0.85% rate
+  // (https://help.phantom.com/articles/5985106844435), switched in the same minutes on Ethereum and Base. On Ethereum:
+  // last native to the old wallet in tx 0x34a80288481faea4d0edab6196a4648a8e654644ffc41a0f1d38c682b9300d7e (20:58:23 UTC),
+  // first native to this one in tx 0x530f50835cb85b3c6a875fe618c203307953eeb8c4b34d93a1d2fb2fb5e08152 (20:57:59 UTC).
+  '0x7d8eb200c45c273e3bef1bc55c09f76805158e96',
 ];
 
 // Solana fetch function
-const fetchSolana = async (_a: any, _b: any, options: FetchOptions) => {
+const fetchSolana = async (options: FetchOptions) => {
   // throw new Error('Fix bug that inflates fees')
   const dailyFees = await getSolanaReceived({
     options,
@@ -39,7 +45,7 @@ const fetchSolana = async (_a: any, _b: any, options: FetchOptions) => {
 };
 
 // ETH fetch function for each chain
-const fetch = async (_a: any, _b: any, options: FetchOptions) => {
+const fetch = async (options: FetchOptions) => {
   // throw new Error('Fix bug that inflates fees')
   const dailyFees = await getETHReceived({
     options,
@@ -62,7 +68,8 @@ const methodology = {
 }
 
 const adapter: SimpleAdapter = {
-  version: 1,
+  version: 2,
+  pullHourly: true,
   dependencies: [Dependencies.ALLIUM],
   methodology,
   adapter: {
@@ -70,6 +77,7 @@ const adapter: SimpleAdapter = {
     [CHAIN.ETHEREUM]: { fetch },
     [CHAIN.BASE]: { fetch },
     [CHAIN.POLYGON]: { fetch },
+    [CHAIN.MONAD]: { fetch },
   },
   isExpensiveAdapter: true
 };

@@ -6,6 +6,7 @@ import { sleep } from "../utils/utils";
 import { getSolanaReceived } from "../helpers/token";
 import coreAssets from "../helpers/coreAssets.json";
 
+//https://github.com/MetaMask/metamask-mobile/blob/main/app/selectors/featureFlagController/card/index.ts
 const configs: Record<string, { withdrawContracts: Array<string>, start: string, getTrasnactionLimit: number }> = {
   [CHAIN.LINEA]: {
     start: '2024-11-13',
@@ -19,6 +20,14 @@ const configs: Record<string, { withdrawContracts: Array<string>, start: string,
     start: '2025-11-11',
     withdrawContracts: [
       '0xdabdafc43b2bc1c7d10c2bbce950a8cad4a367f8',
+    ],
+    getTrasnactionLimit: 10000,
+  },
+  [CHAIN.MONAD]: {
+    start: '2026-03-10',
+    withdrawContracts: [
+      '0x40a695a16c213afef1c87fd471fb73157b948f3f', // global
+      '0x144c1ce815bd1eb71678978fe8641cc4e3fd59e6', // US
     ],
     getTrasnactionLimit: 10000,
   },
@@ -48,12 +57,12 @@ async function retry(chain: string, fromBlock: number, toBlock: number, addresse
   return [];
 }
 
-const fetch = async (_a: any, _b: any, options: FetchOptions) => {
+const fetch = async (options: FetchOptions) => {
   const dailyVolume = options.createBalances();
 
   const limit = configs[options.chain].getTrasnactionLimit;
   let transactions: Array<any> = [];
-  let blockNumber = Number(options.fromApi.block);
+  let blockNumber = Number(await options.getFromBlock());
   for (blockNumber; blockNumber <= Number(options.toApi.block); blockNumber += limit + 1) {
     const toBlock = blockNumber + limit > Number(options.toApi.block) ? Number(options.toApi.block) : blockNumber + limit;
     transactions = transactions.concat(await retry(options.chain, blockNumber, toBlock, configs[options.chain].withdrawContracts));
@@ -75,7 +84,7 @@ const fetch = async (_a: any, _b: any, options: FetchOptions) => {
   return { dailyVolume };
 };
 
-const fetchSol = async (_a: any, _b: any, options: FetchOptions) => {
+const fetchSol = async (options: FetchOptions) => {
   const dailyVolume = await getSolanaReceived({
     options,
     target: 'BHEKb1J4oRJP3A8XTCgvB9opPDGD5L9wDQPpUf3oPK1N',
@@ -89,6 +98,8 @@ const fetchSol = async (_a: any, _b: any, options: FetchOptions) => {
 };
 
 const adapter: SimpleAdapter = {
+  version: 2,
+  pullHourly: true,
   fetch,
   dependencies: [Dependencies.ALLIUM],
   adapter: {

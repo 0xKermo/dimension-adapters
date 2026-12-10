@@ -17,7 +17,7 @@ const fetchVolumeWithAuth = async () => {
   return historicalVolume
 }
 
-const fetch = async (_timestamp: number, _at: any, options: FetchOptions) => {
+const fetch = async (options: FetchOptions) => {
 
   const historicalVolume = await fetchVolumeWithAuth()
   const dayTimestamp = getTimestampAtStartOfDayUTC(options.startOfDay)
@@ -31,6 +31,8 @@ const fetch = async (_timestamp: number, _at: any, options: FetchOptions) => {
 }
 
 const adapter: SimpleAdapter = {
+  // neutron dex is withdraw_only (/neutron/dex/params) after the 2026-03-17 maintenance-mode announcement, last stored day 2026-03-23
+  deadFrom: '2026-03-23',
   adapter: {
     [CHAIN.NEUTRON]: {
       fetch,

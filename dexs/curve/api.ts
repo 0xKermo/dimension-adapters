@@ -1,3 +1,7 @@
+// Changes to this helper's revenue logic require further approval before merging:
+// a Trueo market depends on the Curve DEX revenue it feeds (curve).
+
+import { CHAIN } from "../../helpers/chains";
 import { httpGet } from "../../utils/fetchURL";
 
 const CURVE_API_BASE = "https://prices.curve.finance/v1/chains/fees";
@@ -12,6 +16,9 @@ interface CurveChainFees {
   fees_to_lp: number;
   fees_to_dao: number;
   fees_to_treasury: number;
+  // Yield Basis fees, already inside total_fees/fees_to_lp (those pools have admin_fee = 0).
+  // fees/yield-basis reports the same dollars.
+  lp_fees_yb: number;
   chain: string;
 }
 
@@ -25,14 +32,14 @@ interface CurveFeesResponse {
 // Cache the in-flight promise so concurrent calls await the same request
 let cachedPromise: { key: string; promise: Promise<CurveFeesResponse> } | null = null;
 
-export async function fetchCurveApiData(startTimestamp: number, endTimestamp: number): Promise<CurveFeesResponse> {
-  const cacheKey = `${startTimestamp}-${endTimestamp}`;
+export async function fetchCurveApiData(start: number, end: number): Promise<CurveFeesResponse> {
+  const cacheKey = `${start}-${end}`;
 
   if (cachedPromise && cachedPromise.key === cacheKey) {
     return cachedPromise.promise;
   }
 
-  const url = `${CURVE_API_BASE}?start=${startTimestamp}&end=${endTimestamp}`;
+  const url = `${CURVE_API_BASE}?start=${start}&end=${end}`;
   const promise = httpGet(url).catch((err) => {
     // Clear cache on failure so retries can happen
     if (cachedPromise?.key === cacheKey) cachedPromise = null;
@@ -45,7 +52,7 @@ export async function fetchCurveApiData(startTimestamp: number, endTimestamp: nu
 
 // Map DefiLlama chain names to Curve API chain names
 const chainMap: Record<string, string> = {
-  'avax': 'avalanche',
+  [CHAIN.AVAX]: 'avalanche',
 };
 
 export function getChainDataFromApiResponse(response: CurveFeesResponse, chain: string): CurveChainFees | undefined {

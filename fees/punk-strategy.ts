@@ -41,9 +41,9 @@ async function fetch(options: FetchOptions) {
     target: ADDRESS.CRYPTO_PUNKS_NFT,
     topics: [
       ADDRESS.PUNK_BOUGHT_TOPIC, 
-      null as any, 
+      null, 
       ethers.zeroPadValue(ADDRESS.PUNK_STRATEGY_PATCH, 32), 
-      null as any
+      null
     ]
   });
 
@@ -66,6 +66,7 @@ async function fetch(options: FetchOptions) {
 
 const adapter: SimpleAdapter = {
   version: 2,
+  pullHourly: true,
   fetch,
   chains: [CHAIN.ETHEREUM],
   start: '2025-09-06',

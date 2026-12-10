@@ -1,65 +1,73 @@
-import { Adapter, FetchOptions, FetchResult } from "../../adapters/types";
+import { Adapter, FetchOptions } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
 import fetchURL from "../../utils/fetchURL";
-import { METRIC } from "../../helpers/metrics"
 
-const fetch = async (options: FetchOptions): Promise<FetchResult> => {
+const TRADING_FEES = "Trading Fees";
+const FEES_TO_STAKERS = "Trading Fees To STRIKE Stakers";
+
+async function fetchV1(options: FetchOptions) {
+  const data = await fetchURL(
+    `https://app.strikefinance.org/api/analytics/fees?from=${options.startTimestamp}&to=${options.endTimestamp}`,
+  );
+  const dailyFees = options.createBalances();
+  dailyFees.addUSDValue(data.totalFees, TRADING_FEES);
+  return { dailyFees, dailyRevenue: dailyFees, dailyHoldersRevenue: dailyFees };
+}
+
+async function fetchV2(options: FetchOptions) {
+  // The fee ledger refreshes roughly hourly (observed ~50 min), so a day is read only from 02:00 UTC the next day.
+  if (Date.now() < (options.endTimestamp + 2 * 3600) * 1000)
+    throw new Error(`Strike fee ledger for ${options.dateString} is not final yet`);
+
+  const { daily } = await fetchURL("https://api.strikefinance.org/stat/v1/dashboard/revenue-breakdown");
+  const row = daily.find((r: any) => r.day === options.dateString);
+  if (!row) throw new Error(`Missing Strike fee ledger for ${options.dateString}`);
+
   const dailyFees = options.createBalances();
   const dailySupplySideRevenue = options.createBalances();
-  const dailyHoldersRevenue = options.createBalances()
-  const { daily } = await fetchURL(
-    `https://beta.strikefinance.org/api/analytics/fees?from=${options.startTimestamp}&to=${options.endTimestamp}`
-  );
-
-  dailyFees.addCGToken("cardano", Number(daily.totalRevenueByAsset.ADA));
-  dailySupplySideRevenue.addCGToken("cardano", Number(daily.liquidationRevenueByAsset.ADA || 0), METRIC.LIQUIDATION_FEES)
-  dailySupplySideRevenue.addCGToken("cardano", Number(daily.tradingRevenueByAsset.ADA || 0), METRIC.LP_FEES)
-  dailySupplySideRevenue.addCGToken("cardano", Number(daily.lpOpenFeesByAsset.ADA || 0), METRIC.OPEN_CLOSE_FEES)
-  dailyHoldersRevenue.addCGToken("cardano", Number(daily.stakingOpenFeesByAsset.ADA || 0), METRIC.OPEN_CLOSE_FEES);
-
-  if (daily.totalRevenueByAsset.SNEK) {
-    dailyFees.addCGToken("snek", Number(daily.totalRevenueByAsset.SNEK));
-    dailySupplySideRevenue.addCGToken("snek", Number(daily.liquidationRevenueByAsset.SNEK || 0), METRIC.LIQUIDATION_FEES)
-    dailySupplySideRevenue.addCGToken("snek", Number(daily.tradingRevenueByAsset.SNEK || 0), METRIC.LP_FEES)
-    dailySupplySideRevenue.addCGToken("snek", Number(daily.lpOpenFeesByAsset.SNEK || 0), METRIC.OPEN_CLOSE_FEES)
-    dailyHoldersRevenue.addCGToken("snek", Number(daily.stakingOpenFeesByAsset.SNEK || 0), METRIC.OPEN_CLOSE_FEES);
-  }
-
-  return {
-    dailyFees,
-    dailySupplySideRevenue,
-    dailyRevenue: dailyHoldersRevenue,
-    dailyHoldersRevenue,
-    dailyProtocolRevenue: 0,
-  };
-};
+  const dailyRevenue = options.createBalances();
+  dailyFees.addUSDValue(Number(row.gross_fees_usd), TRADING_FEES);
+  dailySupplySideRevenue.addUSDValue(Number(row.maker_rebates_usd), "Maker Rebates");
+  dailySupplySideRevenue.addUSDValue(Number(row.referral_rewards_earned_usd), "Referral Rewards");
+  dailySupplySideRevenue.addUSDValue(Number(row.crate_sweeps_usd), "Crate Funding");
+  dailyRevenue.addUSDValue(Number(row.fees_after_booked_incentives_usd), FEES_TO_STAKERS);
+  return { dailyFees, dailySupplySideRevenue, dailyRevenue, dailyHoldersRevenue: dailyRevenue };
+}
 
 const adapter: Adapter = {
-  version: 2,
+  // The V2 fee ledger is published per UTC day only.
+  version: 1,
   adapter: {
-    [CHAIN.CARDANO]: {
-      fetch,
-      start: "2025-05-16",
-    },
+    // V2 (from 2026-03-20) matches orders on the off-chain Strike node; Cardano only holds the deposit lockers.
+    [CHAIN.CARDANO]: { fetch: fetchV1, start: "2025-05-16", deadFrom: "2026-03-20" },
+    [CHAIN.OFF_CHAIN]: { fetch: fetchV2, start: "2026-03-20" },
   },
-  allowNegativeValue: true, // bad liquidation
+  // Crate funding is booked on the sweep date and can include fees from earlier days.
+  allowNegativeValue: true,
   methodology: {
-    Fees: "All trading fees associated with opening a perpetual position.",
-    SupplySideRevenue: "Includes liquidation fees, trader losses, borrow and open fees",
-    Revenue: "Strike keeps a portion of opening fees.",
-    ProtocolRevenue: "No protocol revenue.",
-    HoldersRevenue: "100% of the opening fees that goes to Strike is distributed to $STRIKE"
+    Fees: "Trading fees paid by traders, before maker rebates, referral rewards and crate rewards.",
+    Revenue: "Trading fees kept by Strike after maker rebates, referral rewards and crate rewards. On the V1 Cardano pool (until 2026-03-20) all trading fees were revenue.",
+    SupplySideRevenue: "Trading fees paid back to makers as rebates, to referrers as referral rewards, and to traders through daily crates.",
+    HoldersRevenue: "All trading fees kept by Strike after maker rebates, referral rewards and crate rewards, distributed to STRIKE stakers about every 15 days. On the V1 Cardano pool (until 2026-03-20) all trading fees went to STRIKE stakers.",
   },
   breakdownMethodology: {
+    Fees: {
+      [TRADING_FEES]: "Taker fees and positive maker fees paid by traders.",
+    },
+    Revenue: {
+      [TRADING_FEES]: "Trading fees on the V1 Cardano pool, all kept by the protocol.",
+      [FEES_TO_STAKERS]: "Trading fees left after maker rebates, referral rewards and crate rewards.",
+    },
     SupplySideRevenue: {
-        [METRIC.LIQUIDATION_FEES]: "100% of liquidated collateral from positions that get liquidated goes to LPs",
-        [METRIC.LP_FEES]: "100% of trader losses when positions close at a loss and 100% of hourly borrow fees paid by traders go to LPs",
-        [METRIC.OPEN_CLOSE_FEES]: "A percentage of opening fees charged when traders open new positions goes to LPs"
+      "Maker Rebates": "Rebates paid to makers on eligible maker fills.",
+      "Referral Rewards": "Direct and tier-2 referral rewards earned by referrers.",
+      "Crate Funding": "Share of trading fees swept into the daily crate reward pools for traders.",
     },
     HoldersRevenue: {
-      [METRIC.OPEN_CLOSE_FEES]: "100% of the opening fees that goes to Strike is distributed to $STRIKE stakers once every 3 epochs"
-    }
-  }
+      [TRADING_FEES]: "Trading fees on the V1 Cardano pool, distributed to STRIKE stakers.",
+      [FEES_TO_STAKERS]: "Trading fees left after maker rebates, referral rewards and crate rewards, distributed to STRIKE stakers.",
+    },
+  },
 };
 
 export default adapter;

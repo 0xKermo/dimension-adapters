@@ -1,4 +1,4 @@
-import { ChainBlocks, FetchOptions, SimpleAdapter } from "../../adapters/types";
+import { FetchOptions, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
 import { getDefaultDexTokensBlacklisted } from "../../helpers/lists";
 import { formatAddress } from "../../utils/utils";
@@ -37,6 +37,9 @@ const config: any = {
       "0x46AFE01D758a46d64c7d8E0791314D5db3E2e683",
       "0x3a64Ec3606FF7310E8fAd6FcC008e39705fB496d",
     ],
+    blacklistTokens: [
+      "0xb4e876f6c9d5ba104112d222083527b1dad17103", // VOLLAR - collapsed on chain 2026-11-22, the price service kept its pre-crash quote until 2026-11-23 04:08 UTC
+    ],
   },
   [CHAIN.BOBA]: {
     DODOFeeRouteProxys: [
@@ -55,6 +58,7 @@ const config: any = {
       "0x003B18357460e789e711849749A793c430d14f97",
       "0x2144BF2003bFd9Aa0950716333fBb5B7A1Caeda4",
     ],
+    deadFrom: "2026-07-31",
   },
   [CHAIN.MANTLE]: {
     DODOFeeRouteProxys: [
@@ -109,6 +113,7 @@ const config: any = {
       "0x2aea827424f99a187A2bF056F0782E927AB2066a",
       "0x0e038eaEf8383dfcE2B80b6E4E3F25Fd963527C4",
     ],
+    deadFrom: "2026-08-12",
   },
   [CHAIN.ZIRCUIT]: {
     DODOFeeRouteProxys: [
@@ -124,12 +129,10 @@ const abis = {
 };
 
 const fetch = async (
-  timestamp: number,
-  _: ChainBlocks,
   { createBalances, getLogs, chain }: FetchOptions
 ) => {
   const dailyVolume = createBalances();
-  const blacklistTokens = getDefaultDexTokensBlacklisted(chain)
+  const blacklistTokens = getDefaultDexTokensBlacklisted(chain).concat((config[chain].blacklistTokens ?? []).map(formatAddress))
   const logs = (await getLogs({
     targets: config[chain].DODOFeeRouteProxys,
     eventAbi: abis.OrderHistory,
@@ -138,7 +141,7 @@ const fetch = async (
   logs.forEach((log: any) => {
     dailyVolume.add(log.fromToken, log.fromAmount);
   });
-  return { timestamp, dailyVolume };
+  return { dailyVolume };
 };
 
 const adapter_agg = {
@@ -146,10 +149,12 @@ const adapter_agg = {
 };
 
 Object.keys(config).forEach(
-  (chain) => ((adapter_agg.adapter as any)[chain] = { fetch, start: "2024-08-01" })
+  (chain) => ((adapter_agg.adapter as any)[chain] = { fetch, start: "2024-08-01", deadFrom: config[chain].deadFrom })
 );
 
 const adapter: SimpleAdapter = {
+  version: 2,
+  pullHourly: true,
   adapter: adapter_agg.adapter,
 };
 

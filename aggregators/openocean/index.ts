@@ -1,104 +1,97 @@
 import { CHAIN } from "../../helpers/chains";
 import { FetchOptions, SimpleAdapter } from "../../adapters/types";
-import fetchURL from "../../utils/fetchURL";
-import { formatAddress } from "../../utils/utils";
-import { getDefaultDexTokensBlacklisted } from "../../helpers/lists";
+import { getEnv } from "../../helpers/env";
+import { httpGet } from "../../utils/fetchURL";
+import { sleep } from "../../utils/utils";
 
-const URL = "https://open-api.openocean.finance/v3";
-const EVM_CHAIN_ADDRESSES: Record<string, string> = {
-  [CHAIN.ETHEREUM]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.BSC]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.POLYGON]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.AVAX]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.FANTOM]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.ARBITRUM]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.OPTIMISM]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.ERA]: "0x36A1aCbbCAfca2468b85011DDD16E7Cb4d673230",
-  [CHAIN.BASE]: "0x6352a56caadc4f1e25cd6c75970fa768a3304e64",
-  [CHAIN.OP_BNB]: "0x6352a56caadc4f1e25cd6c75970fa768a3304e64",
-  [CHAIN.LINEA]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.MANTLE]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.MANTA]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.TELOS]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.SCROLL]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.XDAI]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.CRONOS]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.HARMONY]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.BLAST]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.MODE]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  // [CHAIN.ROOTSTOCK]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  // [CHAIN.SEI]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.GRAVITY]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.KAVA]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.METIS]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.CELO]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.POLYGON_ZKEVM]: "0x6dd434082EAB5Cd134B33719ec1FF05fE985B97b",
-  [CHAIN.MOONRIVER]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.AURORA]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.APECHAIN]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.SONIC]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.BERACHAIN]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.UNICHAIN]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.FLARE]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.SWELLCHAIN]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.HYPERLIQUID]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64",
-  [CHAIN.MONAD]: "0x6352a56caadC4F1E25CD6c75970Fa768A3304e64"
+// https://docs.de1.exchange/docs/overview/supported-chains
+const URL = "https://open-api-pro.de1.exchange/v3";
+
+// De1 429s when every chain hits getDailyVolume at once (runAdapter uses Promise.all).
+const REQUEST_GAP_MS = 1500;
+let requestQueue: Promise<unknown> = Promise.resolve();
+
+const queuedHttpGet = (url: string, options?: Parameters<typeof httpGet>[1]) => {
+  const result = requestQueue.then(() => httpGet(url, options));
+  requestQueue = result.catch(() => undefined).then(() => sleep(REQUEST_GAP_MS));
+  return result;
 };
 
-const NON_EVM_CHAINS: Record<string, string> = {
-  [CHAIN.SOLANA]: "2025-05-17",
-  [CHAIN.APTOS]: "2025-05-17",
-  [CHAIN.SUI]: "2025-05-17",
-  [CHAIN.NEAR]: "2025-05-17",
-  [CHAIN.STARKNET]: "2025-05-17",
+const chainConfig: Record<string, { chainCode: string; start: string; deadFrom?: string }> = {
+  [CHAIN.ETHEREUM]: { chainCode: "eth", start: "2022-01-01" },
+  [CHAIN.BSC]: { chainCode: "bsc", start: "2022-01-01" },
+  [CHAIN.ARBITRUM]: { chainCode: "arbitrum", start: "2022-01-01" },
+  [CHAIN.BASE]: { chainCode: "base", start: "2022-01-01" },
+  [CHAIN.POLYGON_ZKEVM]: { chainCode: "polygon_zkevm", start: "2022-01-01" },
+  [CHAIN.HYPERLIQUID]: { chainCode: "hyperevm", start: "2022-01-01" },
+  [CHAIN.POLYGON]: { chainCode: "polygon", start: "2022-01-01" },
+  [CHAIN.AVAX]: { chainCode: "avax", start: "2022-01-01" },
+  [CHAIN.FANTOM]: { chainCode: "fantom", start: "2022-01-01" },
+  [CHAIN.OPTIMISM]: { chainCode: "optimism", start: "2022-01-01" },
+  [CHAIN.ERA]: { chainCode: "zksync", start: "2022-01-01" },
+  [CHAIN.OP_BNB]: { chainCode: "opbnb", start: "2022-01-01", deadFrom: "2026-11-12" },
+  [CHAIN.LINEA]: { chainCode: "linea", start: "2022-01-01" },
+  [CHAIN.MANTLE]: { chainCode: "mantle", start: "2022-01-01" },
+  [CHAIN.MANTA]: { chainCode: "manta", start: "2022-01-01" },
+  [CHAIN.TELOS]: { chainCode: "telos", start: "2022-01-01" },
+  [CHAIN.SCROLL]: { chainCode: "scroll", start: "2022-01-01" },
+  [CHAIN.XDAI]: { chainCode: "xdai", start: "2022-01-01" },
+  [CHAIN.CRONOS]: { chainCode: "cronos", start: "2022-01-01" },
+  [CHAIN.HARMONY]: { chainCode: "harmony", start: "2022-01-01" },
+  [CHAIN.BLAST]: { chainCode: "blast", start: "2022-01-01" },
+  [CHAIN.MODE]: { chainCode: "mode", start: "2022-01-01", deadFrom: "2026-11-12" },
+  [CHAIN.ROOTSTOCK]: { chainCode: "rootstock", start: "2022-01-01" },
+  [CHAIN.SEI]: { chainCode: "sei", start: "2022-01-01" },
+  [CHAIN.GRAVITY]: { chainCode: "gravity", start: "2022-01-01" },
+  [CHAIN.KAVA]: { chainCode: "kava", start: "2022-01-01", deadFrom: "2026-11-12" },
+  [CHAIN.METIS]: { chainCode: "metis", start: "2022-01-01" },
+  [CHAIN.CELO]: { chainCode: "celo", start: "2022-01-01" },
+  [CHAIN.MOONRIVER]: { chainCode: "moonriver", start: "2022-01-01" },
+  [CHAIN.AURORA]: { chainCode: "aurora", start: "2022-01-01", deadFrom: "2026-11-12" },
+  [CHAIN.APECHAIN]: { chainCode: "ape", start: "2022-01-01", deadFrom: "2026-11-12" },
+  [CHAIN.SONIC]: { chainCode: "sonic", start: "2022-01-01" },
+  [CHAIN.BERACHAIN]: { chainCode: "bera", start: "2022-01-01" },
+  [CHAIN.UNICHAIN]: { chainCode: "uni", start: "2022-01-01" },
+  [CHAIN.FLARE]: { chainCode: "flare", start: "2022-01-01" },
+  [CHAIN.SWELLCHAIN]: { chainCode: "swell", start: "2022-01-01" },
+  [CHAIN.MONAD]: { chainCode: "monad", start: "2025-05-17" },
+  [CHAIN.SOLANA]: { chainCode: "solana", start: "2025-05-17", deadFrom: "2026-11-12" },
+  //not listed on De1 Swap API: https://docs.de1.exchange/docs/overview/supported-chains
+  [CHAIN.APTOS]: { chainCode: "aptos", start: "2025-05-17", deadFrom: "2026-11-18" },
+  [CHAIN.SUI]: { chainCode: "sui", start: "2025-05-17", deadFrom: "2026-11-12" },
+  [CHAIN.NEAR]: { chainCode: "near", start: "2025-05-17", deadFrom: "2026-11-18" },
+  [CHAIN.STARKNET]: { chainCode: "starknet", start: "2025-05-17", deadFrom: "2026-11-12" },
+  [CHAIN.ROBINHOOD]: { chainCode: "robinhood", start: "2026-05-17" },
+  [CHAIN.PLASMA]: { chainCode: "plasma", start: "2026-01-01" },
+  [CHAIN.PLUME]: { chainCode: "plume", start: "2026-01-01" },
+  [CHAIN.INJECTIVE]: { chainCode: "injective", start: "2026-02-20" },
+  [CHAIN.TAC]: { chainCode: "tac", start: "2026-01-01", deadFrom: "2026-11-12" },
+  [CHAIN.ONTOLOGY_EVM]: { chainCode: "ont", start: "2026-01-01", deadFrom: "2026-11-18" },
+  [CHAIN.ARC]: { chainCode: "arc", start: "2026-09-17" },
+  [CHAIN.ELYSIUM]: { chainCode: "elysium", start: "2026-11-01" },
 };
 
 const fetch = async (options: FetchOptions) => {
-  if (NON_EVM_CHAINS[options.chain]) {
-    const { data } = await fetchURL(`${URL}/${options.chain}/getDailyVolume?timestamp=${options.startOfDay}`);
-    const { dailyVolume } = data || { dailyVolume: 0 };
-    return { dailyVolume };
-  }
-  const dailyVolume = options.createBalances();
-  const blacklistTokens: Array<string> = getDefaultDexTokensBlacklisted(options.chain)
-  const logs = await options.getLogs({
-    target: EVM_CHAIN_ADDRESSES[options.chain],
-    eventAbi:
-      "event Swapped(address indexed sender,address indexed srcToken,address indexed dstToken,address dstReceiver,uint256 amount,uint256 spentAmount,uint256 returnAmount,uint256 minReturnAmount,uint256 guaranteedAmount,address referrer)",
-  });
+  const { chainCode } = chainConfig[options.chain];
 
-  logs.forEach((log) => {
-    if (!blacklistTokens.includes(formatAddress(log.dstToken))) {
-      dailyVolume.add(log.dstToken, log.returnAmount);
-    }
-  });
+  const apiKey = getEnv("DE1_API_KEY");
+  if (!apiKey) throw new Error("DE1_API_KEY is not set");
 
-  return {
-    dailyVolume,
-  };
+  const res = await queuedHttpGet(
+    `${URL}/${chainCode}/getDailyVolume?timestamp=${options.startOfDay}`,
+    { headers: { apikey: apiKey } },
+  );
+
+  const dailyVolume = res?.data?.dailyVolume;
+  if (dailyVolume == null) throw new Error(`OpenOcean API missing dailyVolume for ${options.chain}`);
+
+  return { dailyVolume };
 };
 
 const adapter: SimpleAdapter = {
-  version: 2,
-  adapter: {
-    ...Object.entries(EVM_CHAIN_ADDRESSES).reduce((acc, [chain, _]) => {
-      return {
-        ...acc,
-        [chain]: {
-          fetch,
-        },
-      };
-    }, {}),
-    ...Object.entries(NON_EVM_CHAINS).reduce((acc, [chain, _]) => {
-      return {
-        ...acc,
-        [chain]: {
-          fetch,
-          start: NON_EVM_CHAINS[chain],
-        },
-      };
-    }, {})
-  }
+  version: 1,
+  fetch,
+  adapter: chainConfig,
 };
 
 export default adapter;

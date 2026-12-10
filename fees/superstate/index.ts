@@ -1,17 +1,19 @@
+import ADDRESSES from '../../helpers/coreAssets.json'
 import { FetchOptions, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
 import * as sdk from "@defillama/sdk";
 
-const USTB = {
-  ethereum: "0x43415eB6ff9DB7E26A15b704e7A3eDCe97d31C4e",
-  plume_mainnet: "0xe4fa682f94610ccd170680cc3b045d77d9e528a8",
+const USTB: Record<string, string> = {
+  [CHAIN.ETHEREUM]: "0x43415eB6ff9DB7E26A15b704e7A3eDCe97d31C4e",
+  [CHAIN.PLUME]: ADDRESSES.plume_mainnet.USTB,
 };
-const USTB_CHAINLINK_ORACLE = "0xE4fA682f94610cCd170680cc3B045d77D9E528a8";
-const PRICING_ABI = "function latestRoundData() external view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)";
+const USTB_CHAINLINK_ORACLE = ADDRESSES.plume_mainnet.USTB;
+const PRICING_ABI =
+  "function latestRoundData() external view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)";
 
 async function getPrices(timestamp: number): Promise<number> {
-  const api = new sdk.ChainApi({ chain: CHAIN.ETHEREUM, timestamp })
-  await api.getBlock()
+  const api = new sdk.ChainApi({ chain: CHAIN.ETHEREUM, timestamp });
+  await api.getBlock();
 
   const price = await api.call({
     abi: PRICING_ABI,
@@ -36,7 +38,9 @@ const fetch = async (options: FetchOptions) => {
   const dailyRevenue = options.createBalances();
   const oneYear = 365 * 24 * 60 * 60;
   const timeFrame = options.toTimestamp - options.fromTimestamp;
-  dailyRevenue.addUSDValue((totalSupply * priceToday * 0.0015 * timeFrame) / oneYear);
+  dailyRevenue.addUSDValue(
+    (totalSupply * priceToday * 0.0015 * timeFrame) / oneYear,
+  );
   dailyFees.add(dailyRevenue);
 
   return {
@@ -47,11 +51,14 @@ const fetch = async (options: FetchOptions) => {
 
 const methodology = {
   Fees: "Total Yields from RWA Yields",
-  Revenue: "0.15% Annual Management fee collected by superstate",
+  Revenue: "0.15% Annual Management fee collected by Invesco",
 };
 
+// no pullHourly: NAV comes from a once-a-day oracle print and intra-day negative prints are netted
+// in a daily window but fail (negative value) in an hourly one, inflating the hourly sum ~15%
 const adapter: SimpleAdapter = {
   version: 2,
+  pullHourly: false,
   methodology,
   fetch,
   chains: [CHAIN.ETHEREUM, CHAIN.PLUME],

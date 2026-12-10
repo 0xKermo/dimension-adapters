@@ -9,3 +9,8 @@ test.js
 
 cli/dimensionModules.json
 wash/
+*.log
+
+.claude
+CLAUDE.md
+skills/dimension-failure-fixer/

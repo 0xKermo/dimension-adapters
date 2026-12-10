@@ -14,10 +14,10 @@ Here are the different materialized query you can find in the query below:
 
 import { Dependencies, FetchOptions, SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
-import { METRIC } from "../../helpers/metrics";
 import { queryDuneSql } from "../../helpers/dune";
+import { SanctumMetric } from "../sanctum";
 
-const fetch: any = async (_a: any, _b: any, options: FetchOptions) => {
+const fetch: any = async (options: FetchOptions) => {
   const fees = await queryDuneSql(
     options,
     `
@@ -39,7 +39,7 @@ const fetch: any = async (_a: any, _b: any, options: FetchOptions) => {
           /* deposit stake */, 0x0e /* deposit sol */, 0x17 /* deposit stake with slippage */, 0x19 /* deposit sol with slippage */)
           AND tx_success = TRUE
           AND block_time >= FROM_UNIXTIME(${options.startTimestamp})
-          AND block_time <= FROM_UNIXTIME(${options.endTimestamp})
+          AND block_time < FROM_UNIXTIME(${options.endTimestamp})
       ), transfer_txns AS (
         SELECT
           tx_id,
@@ -70,7 +70,7 @@ const fetch: any = async (_a: any, _b: any, options: FetchOptions) => {
           )
           AND tx_success = TRUE
           AND block_time >= FROM_UNIXTIME(${options.startTimestamp})
-          AND block_time <= FROM_UNIXTIME(${options.endTimestamp})
+          AND block_time < FROM_UNIXTIME(${options.endTimestamp})
       ), daily_withdraw_and_deposit_fees AS (
         SELECT SUM(t.amount) / 1e9 AS daily_withdraw_and_deposit_fees
         FROM stake_pool_instructions s
@@ -90,7 +90,8 @@ const fetch: any = async (_a: any, _b: any, options: FetchOptions) => {
             ON vsa.stake_account = rew.recipient
         WHERE
             rew.reward_type = 'Staking'
-            AND rew.block_time BETWEEN FROM_UNIXTIME(${options.startTimestamp}) AND FROM_UNIXTIME(${options.endTimestamp})
+            AND rew.block_time >= FROM_UNIXTIME(${options.startTimestamp})
+            AND rew.block_time < FROM_UNIXTIME(${options.endTimestamp})
       )
       SELECT
         TRY_CAST(efs.daily_revenue AS DOUBLE) AS daily_epoch_revenue,
@@ -104,20 +105,20 @@ const fetch: any = async (_a: any, _b: any, options: FetchOptions) => {
   const dailyRevenue = options.createBalances();
   const dailySupplySideRevenue = options.createBalances()
 
-  dailyFees.addCGToken('solana', Number(fees[0].daily_epoch_fees), METRIC.STAKING_REWARDS)
-  dailyFees.addCGToken('solana', Number(fees[0].daily_withdraw_and_deposit_fees), METRIC.DEPOSIT_WITHDRAW_FEES)
+  dailyFees.addCGToken('solana', Number(fees[0].daily_epoch_fees), SanctumMetric.LstStakingRewards)
+  dailyFees.addCGToken('solana', Number(fees[0].daily_withdraw_and_deposit_fees), SanctumMetric.DepositWithdrawFees)
 
-  dailyRevenue.addCGToken('solana', Number(fees[0].daily_epoch_revenue), METRIC.STAKING_REWARDS)
-  dailyRevenue.addCGToken('solana', Number(fees[0].daily_withdraw_and_deposit_fees), METRIC.DEPOSIT_WITHDRAW_FEES)
+  dailyRevenue.addCGToken('solana', Number(fees[0].daily_epoch_revenue), SanctumMetric.StakingRewardsToProtocol)
+  dailyRevenue.addCGToken('solana', Number(fees[0].daily_withdraw_and_deposit_fees), SanctumMetric.DepositWithdrawFees)
 
-  dailySupplySideRevenue.addCGToken('solana', Number(fees[0].daily_epoch_fees) - Number(fees[0].daily_epoch_revenue), METRIC.STAKING_REWARDS)
+  dailySupplySideRevenue.addCGToken('solana', Number(fees[0].daily_epoch_fees) - Number(fees[0].daily_epoch_revenue), SanctumMetric.StakingRewardsToStakers)
 
   return {
     dailyFees,
     dailyRevenue: dailyRevenue,
     dailyProtocolRevenue: dailyRevenue,
     dailyHoldersRevenue: 0,
-    dailySupplySideRevenue
+    dailySupplySideRevenue,
   };
 };
 
@@ -131,19 +132,19 @@ const methodology = {
 
 const breakdownMethodology = {
   Fees: {
-    [METRIC.STAKING_REWARDS]: 'Validators staking rewards from Sanctum LSTS.',
-    [METRIC.DEPOSIT_WITHDRAW_FEES]: 'SOL deposit and withdraw fees.',
+    [SanctumMetric.LstStakingRewards]: 'Validators staking rewards from Sanctum LSTS.',
+    [SanctumMetric.DepositWithdrawFees]: 'SOL deposit and withdraw fees.',
   },
   Revenue: {
-    [METRIC.STAKING_REWARDS]: '2.5% of validators staking rewards from Sanctum LSTS.',
-    [METRIC.DEPOSIT_WITHDRAW_FEES]: 'All SOL deposit and withdraw fees.',
+    [SanctumMetric.StakingRewardsToProtocol]: '2.5% of validators staking rewards from Sanctum LSTS.',
+    [SanctumMetric.DepositWithdrawFees]: 'All SOL deposit and withdraw fees.',
   },
   ProtocolRevenue: {
-    [METRIC.STAKING_REWARDS]: '2.5% of validators staking rewards from Sanctum LSTS.',
-    [METRIC.DEPOSIT_WITHDRAW_FEES]: 'All SOL deposit and withdraw fees.',
+    [SanctumMetric.StakingRewardsToProtocol]: '2.5% of validators staking rewards from Sanctum LSTS.',
+    [SanctumMetric.DepositWithdrawFees]: 'All SOL deposit and withdraw fees.',
   },
   SupplySideRevenue: {
-    [METRIC.STAKING_REWARDS]: "97.5% of staking rewards go to stakers"
+    [SanctumMetric.StakingRewardsToStakers]: "97.5% of staking rewards go to stakers"
   }
 }
 

@@ -10,31 +10,23 @@ interface IVolumeall {
 
 const historicalVolumeEndpoint = "https://api-mainnet-prod.minswap.org/defillama/v2/volume-series";
 
-const fetch = async (timestamp: number, _: ChainBlocks, { startOfDay, createBalances, }: FetchOptions) => {
+const fetch = async ({ startOfDay, createBalances, }: FetchOptions) => {
   const dailyVolume = createBalances();
   const vols: IVolumeall[] = (await httpGet(historicalVolumeEndpoint));
   const volData = vols
     .find(dayItem => new Date(Number(dayItem.time)).getTime() / 1000 === startOfDay)
-  dailyVolume.addGasToken(volData?.volume)
+  // the api returns lovelace. key it as cardano:lovelace, addGasToken's cardano null-address key only has prices from 2023-03-21
+  dailyVolume.addToken("lovelace", volData?.volume)
 
   return {
-    timestamp: startOfDay,
     dailyVolume,
   }
 }
 
-const getStartTimestamp = async () => {
-  const historicalVolume: IVolumeall[] = (await httpGet(historicalVolumeEndpoint));
-  return (new Date(Number(historicalVolume[0].time)).getTime()) / 1000;
-}
-
 const adapter: SimpleAdapter = {
-  adapter: {
-    [CHAIN.CARDANO]: {
-      start: '2022-03-24',
-      fetch: fetch,
-    }
-  }
+  fetch,
+  chains: [CHAIN.CARDANO],
+  start: '2022-03-24',
 };
 
 export default adapter;

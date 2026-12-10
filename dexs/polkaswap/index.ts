@@ -1,54 +1,57 @@
-import { gql, GraphQLClient } from "graphql-request";
-import { SimpleAdapter } from "../../adapters/types";
+import { SimpleAdapter, FetchOptions } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
-import { getUniqStartOfTodayTimestamp } from "../../helpers/getUniSubgraphVolume";
+import { httpGet } from "../../utils/fetchURL";
+import { sleep } from "../../utils/utils";
 
-const getDailyVolume = () => {
-  return gql`
-    query NetworkVolumeQuery($after: Cursor, $fees: Boolean!, $type: SnapshotType, $from: Int, $to: Int) {
-        entities: networkSnapshots(after: $after, orderBy: TIMESTAMP_DESC, filter: {and: [{type: {equalTo: $type}}, {timestamp: {lessThanOrEqualTo: $to}}, {timestamp: {greaterThanOrEqualTo: $from}}]}) {
-        nodes {
-          timestamp
-          volumeUSD @skip(if: $fees)
-          fees @include(if: $fees)
-        }
-      }
-  }`
+const API = "https://sorametrics.org";
+
+// SoraMetrics limits each route per IP per minute (10-300 requests); wait out a 429 instead of failing the window
+async function get(path: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await httpGet(`${API}${path}`, { timeout: 30000 });
+    } catch (e: any) {
+      if (attempt >= 3 || !String(e?.message).includes("429")) throw e;
+      await sleep(61000);
+    }
+  }
 }
 
-const graphQLClient = new GraphQLClient("https://api.subquery.network/sq/sora-xor/sora-prod");
-const getGQLClient = () => {
-  return graphQLClient
-}
+const fetch = async (options: FetchOptions) => {
+  const { startTimestamp, endTimestamp } = options;
 
-interface IGraphResponse {
-  timestamp: number;
-  volumeUSD: string;
-}
+  const { jobs } = await get("/health/freshness");
+  const cursor = jobs?.find((job: any) => job.job_name === "substrate_live")?.last_processed_block;
+  if (!Number.isInteger(cursor)) throw new Error("SoraMetrics: no indexer cursor");
+  const { timestamp: cursorMs } = await get(`/block/${cursor}`);
+  if (!(cursorMs >= endTimestamp * 1000)) throw new Error(`SoraMetrics indexer is behind the window end (block ${cursor})`);
 
-const fetch = async (timestamp: number) => {
-  const dayTimestamp = getUniqStartOfTodayTimestamp(new Date(timestamp * 1000));
-  const value = {fees: false,after: "", type: "DAY", from: 1673136000, to: dayTimestamp }
-  const historicalVolume: IGraphResponse[] = (await getGQLClient().request(getDailyVolume(), value)).entities.nodes;
-  const totalVolume = historicalVolume
-    .filter(volItem => volItem.timestamp <= dayTimestamp)
-    .reduce((acc, { volumeUSD }) => acc + Number(volumeUSD), 0)
-  const dailyVolume = historicalVolume
-    .find(dayItem => dayItem.timestamp === dayTimestamp)?.volumeUSD
+  const previous = await get(`/history/global/swaps?limit=1&timestamp=${startTimestamp * 1000 - 1}`);
+  const startBlock = previous?.data?.[0]?.block;
+  if (!Number.isInteger(startBlock)) throw new Error("SoraMetrics: no swap before the window start");
 
-  return {
-    // totalVolume: totalVolume,
-    dailyVolume: dailyVolume,
-    timestamp: dayTimestamp,
-  };
-}
+  const dailyVolume = options.createBalances();
+  let path = `/history/global/swaps?limit=100&timestamp=${endTimestamp * 1000 - 1}`;
+  while (true) {
+    const { data, next_before } = await get(path);
+    if (!Array.isArray(data) || !data.length) throw new Error("SoraMetrics: swaps ended before the window start");
+    for (const swap of data) {
+      if (swap.block <= startBlock) return { dailyVolume };
+      dailyVolume.addUSDValue(swap.in.usd);
+    }
+    if (!next_before) throw new Error("SoraMetrics: swaps ended before the window start");
+    path = `/history/global/swaps?limit=100&before=${next_before}`;
+  }
+};
 
 const adapter: SimpleAdapter = {
-  adapter: {
-    [CHAIN.SORA]: {
-      fetch: fetch,
-      start: '2023-01-08'
-    },
+  version: 2,
+  pullHourly: true,
+  fetch,
+  chains: [CHAIN.SORA],
+  start: '2023-01-08',
+  methodology: {
+    Volume: "Swaps executed through Polkaswap's liquidity proxy on SORA, each valued at its cheaper priced leg; swaps where neither token has a price are excluded.",
   },
 };
 

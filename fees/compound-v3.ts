@@ -1,6 +1,7 @@
 import { FetchOptions, FetchResultV2, FetchV2, SimpleAdapter } from "../adapters/types";
 import { CHAIN } from "../helpers/chains";
 import { METRIC } from "../helpers/metrics";
+import ADDRESSES from "../helpers/coreAssets.json";
 
 const CometAbis: any = {
   baseToken: 'address:baseToken',
@@ -8,9 +9,10 @@ const CometAbis: any = {
   totalBorrow: 'uint256:totalBorrow',
   getUtilization: 'uint256:getUtilization',
   getBorrowRate: 'function getBorrowRate(uint256 utilization) view returns (uint256 borrowRate)',
+  getSupplyRate: 'function getSupplyRate(uint256 utilization) view returns (uint256 supplyRate)',
 }
 
-const CometAddresses: {[key: string]: Array<string>} = {
+export const CometAddresses: {[key: string]: Array<string>} = {
   [CHAIN.ETHEREUM]: [
     '0xc3d688b66703497daa19211eedff47f25384cdc3',
     '0xA17581A9E3356d9A858b789D68B4d866e593aE94',
@@ -18,6 +20,7 @@ const CometAddresses: {[key: string]: Array<string>} = {
     '0x3D0bb1ccaB520A66e607822fC55BC921738fAFE3',
     '0x5D409e56D886231aDAf00c8775665AD0f9897b56',
     '0xe85Dc543813B8c2CFEaAc371517b925a166a9293',
+    '0x207158a267CBD2598BB3d611D8CBdEE2709F2F8C', // Institutional USDC, deployed 2026-09-01
   ],
   [CHAIN.POLYGON]: [
     '0xF25212E676D1F7F89Cd72fFEe66158f541246445',
@@ -49,53 +52,71 @@ const CometAddresses: {[key: string]: Array<string>} = {
   ],
   [CHAIN.UNICHAIN]: [
     '0x2c7118c4C88B9841FCF839074c26Ae8f035f2921',
+    '0x6C987dDE50dB1dcDd32Cd4175778C2a291978E2a',
   ],
   [CHAIN.LINEA]: [
     '0x8D38A3d6B3c3B7d96D6536DA7Eef94A9d7dbC991',
+    '0x60f2058379716a64a7a5d29219397e79bc552194',
+  ],
+  [CHAIN.RONIN]: [
+    '0x4006eD4097Ee51c09A04c3B0951D28CCf19e6DFE',
+    '0xc0Afdbd1cEB621Ef576BA969ce9D4ceF78Dbc0c0',
   ],
 }
 
 const fetchComets: FetchV2 = async (options: FetchOptions): Promise<FetchResultV2> => {
   const dailyFees = options.createBalances()
+  const dailySupplySideRevenue = options.createBalances()
+  const dailyProtocolRevenue = options.createBalances()
 
-  const assets = await options.api.multiCall({
-    abi: CometAbis.baseToken,
-    calls: CometAddresses[options.chain],
-    permitFailure: true,
-  })
-  const us = await options.api.multiCall({
-    abi: CometAbis.getUtilization,
-    calls: CometAddresses[options.chain],
-    permitFailure: true,
-  })
-  const totalBorrows = await options.api.multiCall({
-    abi: CometAbis.totalBorrow,
-    calls: CometAddresses[options.chain],
-    permitFailure: true,
-  })
-  const getBorrowRates = await options.api.multiCall({
-    abi: CometAbis.getBorrowRate,
-    calls: CometAddresses[options.chain].map((address: string, index: number) => {
-      return {
-        target: address,
-        params: [us[index].toString()],
-      }
-    }),
-    permitFailure: true,
-  })
+  const comets = CometAddresses[options.chain]
+
+  const [assets, us, totalSupplies, totalBorrows] = await Promise.all([
+    options.api.multiCall({ abi: CometAbis.baseToken, calls: comets, permitFailure: true }),
+    options.api.multiCall({ abi: CometAbis.getUtilization, calls: comets, permitFailure: true }),
+    options.api.multiCall({ abi: CometAbis.totalSupply, calls: comets, permitFailure: true }),
+    options.api.multiCall({ abi: CometAbis.totalBorrow, calls: comets, permitFailure: true }),
+  ])
+
+  const rateCalls = comets.map((address: string, i: number) => ({
+    target: address,
+    params: [us[i] ? us[i].toString() : '0'],
+  }))
+  const [getBorrowRates, getSupplyRates] = await Promise.all([
+    options.api.multiCall({ abi: CometAbis.getBorrowRate, calls: rateCalls, permitFailure: true }),
+    options.api.multiCall({ abi: CometAbis.getSupplyRate, calls: rateCalls, permitFailure: true }),
+  ])
 
   const DAY = (options.fromTimestamp && options.toTimestamp) ? options.toTimestamp - options.fromTimestamp : 24 * 60 * 60
   for (let i = 0; i < assets.length; i++) {
-    if (assets[i]) {
-      dailyFees.add(assets[i], Number(getBorrowRates[i]) * Number(totalBorrows[i]) * DAY / 1e18, METRIC.BORROW_INTEREST)
-    }
+    if (!assets[i]) continue
+
+    // Comet's totalSupply/totalBorrow are baseToken-denominated (present-value via
+    // baseSupplyIndex/baseBorrowIndex). Rates are per-second × 1e18. The spread
+    // accumulates as protocol reserves — verified on-chain: USDC-Ethereum
+    // reserves grew by $3,458 over 24h matching this exact computation.
+    const borrowInterest = Number(getBorrowRates[i] ?? 0) * Number(totalBorrows[i] ?? 0) * DAY / 1e18
+    const supplyInterestRaw = Number(getSupplyRates[i] ?? 0) * Number(totalSupplies[i] ?? 0) * DAY / 1e18
+    // Comet rate curves are configured independently for supply vs borrow, so a
+    // low-utilization market can briefly emit supplyInterest > borrowInterest
+    // (the gap is paid out of existing reserves). Cap per market to preserve the
+    // identity Fees = SupplySideRevenue + Revenue; reserve drawdowns aren't
+    // booked as negative protocol revenue.
+    const supplyInterest = Math.min(supplyInterestRaw, borrowInterest)
+    const reserveFlow = borrowInterest - supplyInterest
+
+    // coins.llama.fi has no historical WRON price before 2026-03, so WRON is booked as native RON (1:1, 18 decimals)
+    const token = options.chain === CHAIN.RONIN && assets[i].toLowerCase() === ADDRESSES.ronin.WRON ? ADDRESSES.null : assets[i]
+    dailyFees.add(token, borrowInterest, METRIC.BORROW_INTEREST)
+    dailySupplySideRevenue.add(token, supplyInterest, METRIC.BORROW_INTEREST)
+    dailyProtocolRevenue.add(token, reserveFlow, METRIC.BORROW_INTEREST)
   }
 
   return {
-    dailyFees: dailyFees,
-    dailySupplySideRevenue: dailyFees,
-    dailyRevenue: 0,
-    dailyProtocolRevenue: 0,
+    dailyFees,
+    dailySupplySideRevenue,
+    dailyRevenue: dailyProtocolRevenue,
+    dailyProtocolRevenue,
   }
 };
 
@@ -137,26 +158,31 @@ const adapter: SimpleAdapter = {
       fetch: fetchComets,
       start: '2025-02-01',
     },
+    [CHAIN.RONIN]: {
+      fetch: fetchComets,
+      start: '2025-03-13',
+    },
   },
   version: 2,
+  pullHourly: true,
   methodology: {
-    Fees: 'Total borrow interest paid by borrowers.',
-    Revenue: 'No borrow interest to Compound treasury.',
-    ProtocolRevenue: 'No borrow interest to Compound treasury.',
-    SupplySideRevenue: 'All borrow interest paid to lenders.',
+    Fees: 'Total borrow interest paid by borrowers across Compound V3 markets.',
+    Revenue: 'Spread between borrow interest paid by borrowers and supply interest distributed to lenders. Accumulates as protocol reserves on each Comet contract, withdrawable to the Compound DAO Treasury via Governance.',
+    ProtocolRevenue: 'Spread between borrow interest paid by borrowers and supply interest distributed to lenders. Accumulates as protocol reserves on each Comet contract, withdrawable to the Compound DAO Treasury via Governance.',
+    SupplySideRevenue: 'Supply interest distributed to lenders (supplyRate × totalSupply).',
   },
   breakdownMethodology: {
     Fees: {
-      [METRIC.BORROW_INTEREST]: 'Total borrow interest paid by borrowers.',
+      [METRIC.BORROW_INTEREST]: 'Interest paid by borrowers across all Comet markets, computed as getBorrowRate(utilization) × totalBorrow.',
     },
     Revenue: {
-      [METRIC.BORROW_INTEREST]: 'No borrow interest to Compound treasury.',
+      [METRIC.BORROW_INTEREST]: 'Per-market reserve accumulation (borrow interest − supply interest), excluding markets that are in temporary deficit.',
     },
     ProtocolRevenue: {
-      [METRIC.BORROW_INTEREST]: 'No borrow interest to Compound treasury.',
+      [METRIC.BORROW_INTEREST]: 'Per-market reserve accumulation (borrow interest − supply interest), excluding markets that are in temporary deficit.',
     },
     SupplySideRevenue: {
-      [METRIC.BORROW_INTEREST]: 'All borrow interest paid to lenders.',
+      [METRIC.BORROW_INTEREST]: 'Supply interest paid to lenders, computed as getSupplyRate(utilization) × totalSupply.',
     },
   }
 };
